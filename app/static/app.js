@@ -325,6 +325,13 @@ function attachJobStream(jobId, title) {
       p.classList.remove("hidden", "upload-warn");
       if (msg.kind === "stock_upload") p.classList.add("upload-warn");
       p.innerHTML = `<strong>Action Required on Stock PS5:</strong><br>${msg.message}`;
+      if (msg.kind === "stock_power_on") {
+        p.innerHTML += `<div style="margin-top:10px;"><button class="btn small primary" id="btnPromptCheckNow" type="button">Check Now</button></div>`;
+        $("btnPromptCheckNow").onclick = () =>
+          api(`/api/jobs/${encodeURIComponent(jobId)}/retry`, { method: "POST" }).catch(() => {});
+      }
+    } else if (msg.type === "prompt_clear") {
+      $("promptBox").classList.add("hidden");
     } else if (msg.type === "done" || msg.type === "error") {
       const div = document.createElement("div");
       div.className = `step-item ${msg.type === "done" ? "done" : "error"}`;

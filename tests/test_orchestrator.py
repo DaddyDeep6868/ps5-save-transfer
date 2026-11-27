@@ -113,12 +113,20 @@ class _FakeSaveMgr:
 
 
 class _FakeStockClient(StockClient):
-    def __init__(self, stock_saves: dict[str, dict[str, bytes]], profile_dir: Path) -> None:
+    def __init__(self, stock_saves: dict[str, dict[str, bytes]], profile_dir: Path, probe_sequence: list[tuple[bool, str]] | None = None) -> None:
         super().__init__()
         self.stock_saves = stock_saves
         self.profile_dir = profile_dir
         self.browse_calls = 0
         self.upload_calls: list[dict] = []
+        self.probe_sequence = list(probe_sequence) if probe_sequence else []
+
+    def probe_stock_console(self, stock_ip: str, timeout: float = 2.0, port: int = 1006) -> tuple[bool, str]:
+        if self.probe_sequence:
+            if len(self.probe_sequence) > 1:
+                return self.probe_sequence.pop(0)
+            return self.probe_sequence[0]
+        return True, "awake"
 
     def check_upload_ports_available(self, cmd_port=1004, data_port=1005, disc_port=1006):
         return True, "OK"
@@ -322,4 +330,36 @@ def test_stock_to_modded_unplayed_rollback_and_revert_modded(tmp_path: Path) -> 
         "sdimg_ORIG": b"ENC|PPSA38500|2ce94b4d2e264c29|ORIG"
     }
     assert bak_mgr.load_manifest(bundle_id).status == "reverted"
+
+
+def test_stock_to_modded_waits_for_stock_power_on_and_supports_cancel(tmp_path: Path) -> None:
+    orch, bak_mgr, _, savemgr, stock = _setup_env(
+        tmp_path,
+        stock_saves={"PPSA01547": {"sdimg_MAIN": b"ENC|PPSA01547|5198e6c7ffcf1132|DATA"}},
+        modded_saves={("aaaaaaaa", "PPSA38500"): {"sdimg_OLD": b"ENC|PPSA38500|2ce94b4d2e264c29|OLD"}},
+    )
+    orch.stock_poll_interval = 0.02
+    stock.probe_sequence = [(False, "offline"), (False, "standby"), (True, "awake")]
+
+    j_ok = orch.start_stock_to_modded("PPSA01547", "PPSA38500")
+    hist = _wait_job(orch, j_ok)
+    assert hist[-1]["type"] == "done"
+    prompts = [e for e in hist if e.get("type") == "prompt" and e.get("kind") == "stock_power_on"]
+    assert [p["state"] for p in prompts] == ["offline", "standby"]
+    assert any(e.get("type") == "prompt_clear" for e in hist)
+    assert savemgr.saves[("aaaaaaaa", "PPSA38500")]["sdimg_MAIN"] == b"ENC|PPSA38500|2ce94b4d2e264c29|DATA"
+
+    # Now test Cancel while waiting for Stock PS5 to power on (after Modded backup already completed)
+    stock.probe_sequence = [(False, "offline")]
+    j_cancel = orch.start_stock_to_modded("PPSA01547", "PPSA38500")
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if any(e.get("kind") == "stock_power_on" for e in orch.get_job_history(j_cancel)):
+            break
+        time.sleep(0.01)
+    assert orch.cancel_job(j_cancel) is True
+    h_cancel = _wait_job(orch, j_cancel)
+    assert h_cancel[-1]["type"] == "error"
+    assert "Canceled" in h_cancel[-1]["message"]
+    assert bak_mgr.load_manifest(h_cancel[-1]["bundle_id"]).status == "failed"
 

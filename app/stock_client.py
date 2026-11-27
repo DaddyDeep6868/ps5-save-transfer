@@ -57,6 +57,30 @@ class StockClient:
     def discover_consoles(self, timeout: float = 2.5) -> list[dict]:
         return list(dt_discovery.discover("255.255.255.255", timeout))
 
+    def probe_stock_console(
+        self,
+        stock_ip: str,
+        timeout: float = 2.0,
+        port: int = 1006,
+    ) -> tuple[bool, str]:
+        """Check whether the Stock PS5 is awake via DDP SRCH on UDP port 1006."""
+        host = stock_ip.strip()
+        if not host:
+            return False, "offline"
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(timeout)
+                sock.sendto(dt_discovery.SRCH, (host, port))
+                response, _ = sock.recvfrom(4096)
+        except OSError:
+            return False, "offline"
+        if response.startswith(b"HTTP/1.1 200"):
+            return True, "awake"
+        if response.startswith(b"HTTP/1.1 620"):
+            return False, "standby"
+        return False, "offline"
+
     def check_upload_ports_available(
         self,
         cmd_port: int = 1004,

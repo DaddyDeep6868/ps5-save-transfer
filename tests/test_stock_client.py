@@ -212,3 +212,29 @@ print("[cmd] response complete cmd=0x94", flush=True)
     )
     assert ok is True
     assert any("cmd=0x94" in e["message"] for e in events)
+
+
+def test_probe_stock_console_awake_standby_and_offline() -> None:
+    client = StockClient()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+
+    replies = [b"HTTP/1.1 620 Standby\n", b"HTTP/1.1 200 Ok\n"]
+
+    def _responder() -> None:
+        for payload in replies:
+            _, addr = sock.recvfrom(4096)
+            sock.sendto(payload, addr)
+
+    t = threading.Thread(target=_responder, daemon=True)
+    t.start()
+    try:
+        assert client.probe_stock_console("127.0.0.1", timeout=1.0, port=port) == (False, "standby")
+        assert client.probe_stock_console("127.0.0.1", timeout=1.0, port=port) == (True, "awake")
+        t.join(timeout=1.0)
+        # No more responder -> timeout -> offline
+        assert client.probe_stock_console("127.0.0.1", timeout=0.1, port=port) == (False, "offline")
+        assert client.probe_stock_console("", timeout=0.1, port=port) == (False, "offline")
+    finally:
+        sock.close()

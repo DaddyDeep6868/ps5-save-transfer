@@ -244,6 +244,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Active job not found")
         return {"canceled": job_id}
 
+    @app.post("/api/jobs/{job_id}/retry")
+    def retry_job(job_id: str) -> dict:
+        if not orchestrator.trigger_retry(job_id):
+            raise HTTPException(status_code=404, detail="Active job not found")
+        return {"retried": job_id}
+
     @app.get("/api/jobs/active")
     def active_job() -> dict:
         return {"job": orchestrator.get_active_job()}

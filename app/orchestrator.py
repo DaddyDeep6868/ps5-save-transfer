@@ -46,6 +46,8 @@ class TransferOrchestrator:
         self._lock = threading.Lock()
         self._active_job: dict | None = None
         self._cancel_event: threading.Event | None = None
+        self._retry_event: threading.Event | None = None
+        self.stock_poll_interval: float = 2.0
         self._history: dict[str, list[dict]] = {}
         self._subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
 
@@ -66,6 +68,8 @@ class TransferOrchestrator:
                     self._active_job["message"] = event["message"]
                 elif event["type"] == "prompt":
                     self._active_job["prompt"] = event
+                elif event["type"] == "prompt_clear":
+                    self._active_job["prompt"] = None
                 elif event["type"] in ("done", "error"):
                     self._active_job["status"] = "completed" if event["type"] == "done" else "failed"
                     self._active_job["prompt"] = None
@@ -100,6 +104,16 @@ class TransferOrchestrator:
                 return False
             if self._cancel_event:
                 self._cancel_event.set()
+            if self._retry_event:
+                self._retry_event.set()
+            return True
+
+    def trigger_retry(self, job_id: str) -> bool:
+        with self._lock:
+            if not self._active_job or self._active_job["id"] != job_id:
+                return False
+            if self._retry_event:
+                self._retry_event.set()
             return True
 
     def _begin_job(self, kind: str, summary: str) -> tuple[str, threading.Event]:
@@ -111,6 +125,7 @@ class TransferOrchestrator:
             job_id = f"job-{uuid.uuid4().hex[:10]}"
             cancel_event = threading.Event()
             self._cancel_event = cancel_event
+            self._retry_event = threading.Event()
             self._active_job = {
                 "id": job_id,
                 "kind": kind,
@@ -221,6 +236,51 @@ class TransferOrchestrator:
 
         return converted
 
+    def _wait_for_stock_online(
+        self,
+        job_id: str,
+        stock_ip: str,
+        cancel_event: threading.Event,
+    ) -> None:
+        awake, state = self.stock_client.probe_stock_console(stock_ip)
+        if awake:
+            return
+        last_state: str | None = None
+        while not awake:
+            if cancel_event.is_set():
+                raise RuntimeError("Canceled while waiting for Stock PS5 to power on")
+            if state != last_state:
+                last_state = state
+                detail = (
+                    f"Stock PS5 ({stock_ip}) appears to be in Rest Mode. "
+                    if state == "standby"
+                    else f"Stock PS5 ({stock_ip}) is not reachable (powered off or asleep). "
+                )
+                self._emit(
+                    job_id,
+                    {
+                        "type": "prompt",
+                        "kind": "stock_power_on",
+                        "state": state,
+                        "message": (
+                            f"{detail}Turn on your Stock PS5 and leave it on the home screen — "
+                            "this transfer will resume automatically once it's online (or click Check Now / Cancel)."
+                        ),
+                    },
+                )
+            retry_evt = self._retry_event
+            if retry_evt is not None:
+                retry_evt.wait(timeout=self.stock_poll_interval)
+                retry_evt.clear()
+            else:
+                cancel_event.wait(timeout=self.stock_poll_interval)
+            if cancel_event.is_set():
+                raise RuntimeError("Canceled while waiting for Stock PS5 to power on")
+            awake, state = self.stock_client.probe_stock_console(stock_ip)
+
+        self._emit(job_id, {"type": "prompt_clear"})
+        self._emit(job_id, {"type": "log", "message": "Stock PS5 is online — continuing..."})
+
     def start_sync_stock_profile(self) -> str:
         job_id, cancel_event = self._begin_job("sync_stock", "Sync Stock PS5 Profile")
 
@@ -236,6 +296,7 @@ class TransferOrchestrator:
                 worker.ensure_ready(on_log=lambda m: self._emit(job_id, {"type": "log", "message": m}))
 
                 self._emit(job_id, {"type": "step", "step": "browse", "message": "Browsing Stock PS5 metadata..."})
+                self._wait_for_stock_online(job_id, cfg.stock.ip, cancel_event)
                 res = self.stock_client.run_stock_browse_or_download(
                     stock_ip=cfg.stock.ip,
                     oracle_host=cfg.modded.ip,
@@ -306,6 +367,7 @@ class TransferOrchestrator:
                 manifest = self.backup_manager.load_manifest(bundle_id)
 
                 self._emit(job_id, {"type": "step", "step": "backup_source", "message": f"Downloading Stock PS5 save ({stock_title_id})..."})
+                self._wait_for_stock_online(job_id, cfg.stock.ip, cancel_event)
                 dl = self.stock_client.run_stock_browse_or_download(
                     stock_ip=cfg.stock.ip,
                     oracle_host=cfg.modded.ip,
@@ -455,6 +517,7 @@ class TransferOrchestrator:
                     self._emit(job_id, {"type": "step", "step": "backup_target", "message": "Skipped Stock backup (unplayed game confirmed)."})
                 else:
                     self._emit(job_id, {"type": "step", "step": "backup_target", "message": f"Checking/backing up Stock PS5 save ({stock_title_id})..."})
+                    self._wait_for_stock_online(job_id, cfg.stock.ip, cancel_event)
                     dl = self.stock_client.run_stock_browse_or_download(
                         stock_ip=cfg.stock.ip,
                         oracle_host=cfg.modded.ip,

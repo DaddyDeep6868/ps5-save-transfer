@@ -105,3 +105,15 @@ def test_modded_users_endpoint_lists_save_counts_and_titles(tmp_path: Path) -> N
     assert by_id["2222bbbb"]["ps5_save_count"] == 2
     assert by_id["2222bbbb"]["title_ids"] == ["PPSA38500"]
     assert by_id["3333cccc"]["ps5_save_count"] == 0
+
+
+def test_job_retry_endpoint(tmp_path: Path) -> None:
+    app = create_app(data_dir=tmp_path / "data")
+    client = TestClient(app)
+
+    assert client.post("/api/jobs/nonexistent/retry").status_code == 404
+
+    orch = app.state.orchestrator
+    job_id, _ = orch._begin_job("transfer", "Waiting")
+    assert client.post(f"/api/jobs/{job_id}/retry").status_code == 200
+    assert orch._retry_event.is_set() is True
