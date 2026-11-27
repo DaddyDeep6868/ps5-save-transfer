@@ -313,6 +313,15 @@ class TransferOrchestrator:
                     cfg.stock.user_id_hex = res.user_id_hex
                 if res.firmware:
                     cfg.stock.firmware = res.firmware
+                if (
+                    res.resolved_account_id_hex
+                    and res.resolved_account_id_hex.lower() != cfg.stock.account_id_hex.lower()
+                ):
+                    cfg.stock.account_id_hex = res.resolved_account_id_hex.lower()
+                    self._emit(
+                        job_id,
+                        {"type": "log", "message": f"Updated Stock canonical Account ID to {cfg.stock.account_id_hex}"},
+                    )
                 self.config_store.save(cfg)
                 self._emit(
                     job_id,
@@ -385,6 +394,16 @@ class TransferOrchestrator:
                 if dl.user_id_hex and dl.user_id_hex != cfg.stock.user_id_hex:
                     cfg.stock.user_id_hex = dl.user_id_hex
                     self.config_store.save(cfg)
+                if (
+                    dl.resolved_account_id_hex
+                    and dl.resolved_account_id_hex.lower() != cfg.stock.account_id_hex.lower()
+                ):
+                    cfg.stock.account_id_hex = dl.resolved_account_id_hex.lower()
+                    self.config_store.save(cfg)
+                    self._emit(
+                        job_id,
+                        {"type": "log", "message": f"Updated Stock canonical Account ID to {cfg.stock.account_id_hex}"},
+                    )
 
                 source_copies: list[Path] = []
                 for p in dl.files:
@@ -529,6 +548,16 @@ class TransferOrchestrator:
                         on_event=lambda e: self._emit(job_id, e),
                         cancel_event=cancel_event,
                     )
+                    if (
+                        dl.resolved_account_id_hex
+                        and dl.resolved_account_id_hex.lower() != cfg.stock.account_id_hex.lower()
+                    ):
+                        cfg.stock.account_id_hex = dl.resolved_account_id_hex.lower()
+                        self.config_store.save(cfg)
+                        self._emit(
+                            job_id,
+                            {"type": "log", "message": f"Updated Stock canonical Account ID to {cfg.stock.account_id_hex}"},
+                        )
                     if dl.found and dl.files:
                         target_copies: list[Path] = []
                         for p in dl.files:

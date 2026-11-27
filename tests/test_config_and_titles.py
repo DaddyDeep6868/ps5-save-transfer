@@ -46,6 +46,10 @@ def test_config_roundtrip_and_validation(tmp_path: Path) -> None:
     with pytest.raises(ValidationError):
         AppConfig(stock={"account_id_hex": "not-hex"})
 
+    # Decimal PSN Account IDs are normalized to 16-char canonical hex
+    dec_cfg = AppConfig(stock={"account_id_hex": "3607893473977866321"})
+    assert dec_cfg.stock.account_id_hex == "3211cfffc7e69851"
+
     with pytest.raises(ValidationError):
         AppConfig(keep_last_confirmed=99)
 

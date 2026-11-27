@@ -238,3 +238,55 @@ def test_probe_stock_console_awake_standby_and_offline() -> None:
         assert client.probe_stock_console("", timeout=0.1, port=port) == (False, "offline")
     finally:
         sock.close()
+
+
+def test_run_stock_browse_retries_byte_reversed_on_0x11(tmp_path: Path, monkeypatch) -> None:
+    profile = tmp_path / "stock_profile"
+    meta_dir = profile / "Transfer-Metadata"
+    meta_dir.mkdir(parents=True)
+    shutil.copyfile(VENDOR_GARLIC_ROOT / "poc" / "templates" / "single-save.db", meta_dir / "metadata.db")
+    with closing(sqlite3.connect(meta_dir / "metadata.db")) as conn, conn:
+        conn.execute(
+            "UPDATE user_info_tbl SET user_id = ?, account_id = ?",
+            (int("18c60ea2", 16), int("3211cfffc7e69851", 16)),
+        )
+
+    calls: list[str] = []
+
+    def fake_once(self, **kwargs):
+        calls.append(kwargs["decimal_aid"])
+        if len(calls) == 1:
+            from app.stock_client import StockClientError
+            raise StockClientError("RuntimeError: client rejected Data Transfer with result 0x11.")
+        return False, "14.22", [], True
+
+    monkeypatch.setattr(StockClient, "_run_dt_backend_once", fake_once)
+    client = StockClient()
+    events: list[dict] = []
+    res = client.run_stock_browse_or_download(
+        "192.168.1.50",
+        "192.168.1.60",
+        9022,
+        profile,
+        "5198e6c7ffcf1132",
+        on_event=events.append,
+    )
+    assert calls == ["5879703060196823346", "3607893473977866321"]
+    assert res.resolved_account_id_hex == "3211cfffc7e69851"
+    assert any("retrying with byte-reversed" in e.get("message", "") for e in events)
+
+    # Both fail with 0x11 -> clear error mentioning both values
+    def always_0x11(self, **kwargs):
+        from app.stock_client import StockClientError
+        raise StockClientError("client rejected Data Transfer with result 0x11")
+
+    monkeypatch.setattr(StockClient, "_run_dt_backend_once", always_0x11)
+    import pytest
+    with pytest.raises(Exception, match="5879703060196823346.*3607893473977866321"):
+        client.run_stock_browse_or_download(
+            "192.168.1.50",
+            "192.168.1.60",
+            9022,
+            profile,
+            "5198e6c7ffcf1132",
+        )

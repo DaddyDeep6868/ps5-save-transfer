@@ -14,9 +14,13 @@ def normalize_account_hex(value: str) -> str:
     cleaned = value.strip().lower()
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
-    if not HEX16_RE.fullmatch(cleaned):
-        raise ValueError("Account ID must be exactly 16 hexadecimal characters")
-    return cleaned
+    if HEX16_RE.fullmatch(cleaned):
+        return cleaned
+    if cleaned.isdigit() and len(cleaned) != 16:
+        num = int(cleaned, 10)
+        if 0 <= num < (1 << 64):
+            return f"{num:016x}"
+    raise ValueError("Account ID must be 16 hexadecimal characters or a decimal PSN Account ID")
 
 
 def normalize_ppsa(value: str) -> str:

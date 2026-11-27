@@ -32,6 +32,7 @@ class StockDownloadResult:
     firmware: str
     files: list[Path]
     rebooting: bool = False
+    resolved_account_id_hex: str = ""
 
 
 class StockClient:
@@ -127,7 +128,7 @@ class StockClient:
 
         with closing(sqlite3.connect(f"file:{meta_path.resolve()}?mode=ro", uri=True)) as conn:
             users_rows = conn.execute(
-                "SELECT user_id, user_name, account_id, login_id, online_id, target_owner "
+                "SELECT user_id, user_name, account_id, login_id, online_id, target_owner, uuid "
                 "FROM user_info_tbl ORDER BY user_name"
             ).fetchall()
             entry_rows = conn.execute(
@@ -135,15 +136,21 @@ class StockClient:
                 "WHERE target_type = 3 ORDER BY id"
             ).fetchall()
 
-        users = [
-            {
-                "id": f"{uid:08x}",
-                "name": uname or login_id or online_id or f"{uid:08x}",
-                "account_id_hex": f"{acct:016x}" if acct is not None else "",
-                "target_owner": bool(target_owner),
-            }
-            for uid, uname, acct, login_id, online_id, target_owner in users_rows
-        ]
+        users = []
+        for uid, uname, acct, login_id, online_id, target_owner, uuid_val in users_rows:
+            acct_hex = ""
+            if acct is not None:
+                acct_hex = f"{int(acct) & 0xFFFFFFFFFFFFFFFF:016x}"
+            elif isinstance(uuid_val, str) and len(uuid_val.strip()) == 16:
+                acct_hex = uuid_val.strip().lower()
+            users.append(
+                {
+                    "id": f"{uid:08x}",
+                    "name": uname or login_id or online_id or f"{uid:08x}",
+                    "account_id_hex": acct_hex,
+                    "target_owner": bool(target_owner),
+                }
+            )
         saves = []
         for entry_id, save_path, size, _ in entry_rows:
             ident = dt_metadata.optional_save_identity(save_path, is_directory=True)
@@ -175,23 +182,19 @@ class StockClient:
             return inv["users"][0]["id"]
         return None
 
-    def run_stock_browse_or_download(
+    def _run_dt_backend_once(
         self,
         stock_ip: str,
         oracle_host: str,
         oracle_port: int,
         stock_profile_dir: Path,
-        account_id_hex: str,
+        decimal_aid: str,
         target_title_id: str | None = None,
         hardware_id: int = 0,
         on_event: Callable[[dict], None] | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> StockDownloadResult:
-        stock_profile_dir = Path(stock_profile_dir)
-        stock_profile_dir.mkdir(parents=True, exist_ok=True)
-        decimal_aid = str(int(account_id_hex.strip(), 16))
+    ) -> tuple[bool, str, list[int], bool]:
         metadata_only = target_title_id is None
-
         options = {
             "oracleHost": oracle_host,
             "oraclePort": int(oracle_port),
@@ -308,7 +311,84 @@ class StockClient:
         if last_error or rc != 0:
             raise StockClientError(last_error or f"dt_backend exited with code {rc}")
 
-        resolved_uid = self.resolve_user_for_account(stock_profile_dir, account_id_hex) or ""
+        return found, firmware, selected_ids, rebooting
+
+    def run_stock_browse_or_download(
+        self,
+        stock_ip: str,
+        oracle_host: str,
+        oracle_port: int,
+        stock_profile_dir: Path,
+        account_id_hex: str,
+        target_title_id: str | None = None,
+        hardware_id: int = 0,
+        on_event: Callable[[dict], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> StockDownloadResult:
+        stock_profile_dir = Path(stock_profile_dir)
+        stock_profile_dir.mkdir(parents=True, exist_ok=True)
+        canonical_hex = account_id_hex.strip().lower()
+        reversed_hex = bytes.fromhex(canonical_hex)[::-1].hex()
+        primary_decimal = str(int(canonical_hex, 16))
+        reversed_decimal = str(int(reversed_hex, 16))
+
+        used_hex = canonical_hex
+        try:
+            found, firmware, selected_ids, rebooting = self._run_dt_backend_once(
+                stock_ip=stock_ip,
+                oracle_host=oracle_host,
+                oracle_port=oracle_port,
+                stock_profile_dir=stock_profile_dir,
+                decimal_aid=primary_decimal,
+                target_title_id=target_title_id,
+                hardware_id=hardware_id,
+                on_event=on_event,
+                cancel_event=cancel_event,
+            )
+        except StockClientError as exc:
+            if "0x11" not in str(exc) or reversed_hex == canonical_hex:
+                raise
+            if on_event:
+                on_event(
+                    {
+                        "type": "log",
+                        "message": (
+                            f"Stock PS5 returned 0x11 for {canonical_hex} ({primary_decimal}); "
+                            f"retrying with byte-reversed Account ID {reversed_hex} ({reversed_decimal})..."
+                        ),
+                    }
+                )
+            try:
+                found, firmware, selected_ids, rebooting = self._run_dt_backend_once(
+                    stock_ip=stock_ip,
+                    oracle_host=oracle_host,
+                    oracle_port=oracle_port,
+                    stock_profile_dir=stock_profile_dir,
+                    decimal_aid=reversed_decimal,
+                    target_title_id=target_title_id,
+                    hardware_id=hardware_id,
+                    on_event=on_event,
+                    cancel_event=cancel_event,
+                )
+                used_hex = reversed_hex
+            except StockClientError as exc2:
+                if "0x11" in str(exc2):
+                    raise StockClientError(
+                        f"Stock PS5 rejected Data Transfer with 0x11 for both {canonical_hex} ({primary_decimal}) "
+                        f"and byte-reversed {reversed_hex} ({reversed_decimal}). "
+                        "Verify the Stock PS5 PSN Account ID (e.g. from a PS4 USB backup's PS4/SAVEDATA/<16-hex> folder "
+                        "or a PSN ID lookup) and ensure that PSN user is signed in on the Stock PS5."
+                    ) from exc2
+                raise
+
+        resolved_uid = self.resolve_user_for_account(stock_profile_dir, used_hex) or ""
+        inv = self.read_stock_profile_inventory(stock_profile_dir)
+        resolved_aid = used_hex
+        for u in inv.get("users", []):
+            if u["id"] == resolved_uid and u.get("account_id_hex"):
+                resolved_aid = u["account_id_hex"]
+                break
+
         downloaded_files: list[Path] = []
         if found and selected_ids:
             for entry_id in selected_ids:
@@ -325,6 +405,7 @@ class StockClient:
             firmware=firmware,
             files=downloaded_files,
             rebooting=rebooting,
+            resolved_account_id_hex=resolved_aid,
         )
 
     def stage_external_upload(
