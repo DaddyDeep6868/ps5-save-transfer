@@ -133,8 +133,12 @@
             <input id="cfgModdedIp" type="text" placeholder="192.168.1.60">
             <label for="cfgModdedAid">Account ID (16-hex)</label>
             <input id="cfgModdedAid" type="text" maxlength="16">
-            <label for="cfgModdedUid">Modded User ID (8-hex, auto if 1 user)</label>
-            <input id="cfgModdedUid" type="text" placeholder="8-hex (optional)">
+            <div class="row-between" style="margin-top:8px;">
+              <label for="cfgModdedUid" style="margin:0;">Modded User ID (8-hex)</label>
+              <button class="btn small secondary" id="btnLoadModdedUsers" type="button">Load Users</button>
+            </div>
+            <input id="cfgModdedUid" type="text" placeholder="8-hex — click Load Users to pick">
+            <div id="moddedUserPicker" class="discover-results"></div>
             <div class="grid-2">
               <div>
                 <label for="cfgSavemgrPort">SaveMgr Port</label>

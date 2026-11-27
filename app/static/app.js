@@ -502,13 +502,62 @@ $("btnDiscover").onclick = async () => {
     b.onclick = () => ($("cfgStockIp").value = b.dataset.useStock);
   });
   $("discoverResults").querySelectorAll("[data-use-modded]").forEach((b) => {
-    b.onclick = () => ($("cfgModdedIp").value = b.dataset.useModded);
+    b.onclick = () => {
+      $("cfgModdedIp").value = b.dataset.useModded;
+      loadModdedUsers();
+    };
   });
 };
+
+async function loadModdedUsers() {
+  const box = $("moddedUserPicker");
+  const ip = $("cfgModdedIp").value.trim();
+  const port = Number($("cfgSavemgrPort").value || 8082);
+  if (!ip) {
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = '<span class="muted">Loading modded PS5 users...</span>';
+  try {
+    const data = await api(
+      `/api/modded/users?ip=${encodeURIComponent(ip)}&port=${encodeURIComponent(port)}`
+    );
+    if (!data.reachable) {
+      box.innerHTML = `<span class="muted">${data.error || "SaveMgr unreachable"}</span>`;
+      return;
+    }
+    const users = data.users || [];
+    if (!users.length) {
+      box.innerHTML = '<span class="muted">No users found on modded PS5.</span>';
+      return;
+    }
+    const currentUid = $("cfgModdedUid").value.trim().toLowerCase();
+    box.innerHTML = users
+      .map((u) => {
+        const sample = u.title_ids.length ? ` (${u.title_ids.slice(0, 4).join(", ")}${u.title_ids.length > 4 ? "…" : ""})` : "";
+        const selected = currentUid === u.id.toLowerCase();
+        return `<button class="chip" type="button" data-pick-uid="${u.id}" style="${selected ? "border-color:var(--accent);" : ""}">
+          <strong>${u.name}</strong> · <span class="mono">${u.id}</span> · ${u.ps5_save_count} PS5 save(s)${sample}
+        </button>`;
+      })
+      .join("");
+    box.querySelectorAll("[data-pick-uid]").forEach((btn) => {
+      btn.onclick = () => {
+        $("cfgModdedUid").value = btn.dataset.pickUid;
+        loadModdedUsers();
+      };
+    });
+  } catch (err) {
+    box.innerHTML = `<span class="muted">${err.message}</span>`;
+  }
+}
+
+$("btnLoadModdedUsers").onclick = loadModdedUsers;
 
 (async () => {
   await loadConfig();
   await loadHealth();
+  await loadModdedUsers();
   await loadBackups();
   setInterval(loadHealth, 10000);
 })();

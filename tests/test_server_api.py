@@ -67,3 +67,41 @@ def test_server_endpoints_config_titles_backups_and_lock(tmp_path: Path) -> None
         },
     )
     assert res_conflict.status_code == 409
+
+
+def test_modded_users_endpoint_lists_save_counts_and_titles(tmp_path: Path) -> None:
+    app = create_app(data_dir=tmp_path / "data")
+    client = TestClient(app)
+
+    # Without IP configured
+    res_empty = client.get("/api/modded/users")
+    assert res_empty.status_code == 200
+    assert res_empty.json()["reachable"] is False
+
+    class _FakeSaveMgr:
+        def list_users(self):
+            return [
+                {"id": "1111aaaa", "name": "Guest"},
+                {"id": "2222bbbb", "name": "MainMod"},
+                {"id": "3333cccc", "name": "Alt"},
+            ]
+
+        def list_saves(self):
+            return [
+                {"uid": "2222bbbb", "title_id": "PPSA38500", "type": "ps5", "backup": False, "usb": False},
+                {"uid": "2222bbbb", "title_id": "PPSA38500", "type": "ps5", "backup": False, "usb": False},
+                {"uid": "2222bbbb", "title_id": "PPSA38500", "type": "ps5", "backup": True, "usb": False},
+                {"uid": "3333cccc", "title_id": "CUSA12345", "type": "ps4", "backup": False, "usb": False},
+            ]
+
+    app.state.savemgr_factory = lambda host, port: _FakeSaveMgr()
+    res = client.get("/api/modded/users?ip=192.168.1.60&port=8082")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["reachable"] is True
+    assert len(data["users"]) == 3
+    by_id = {u["id"]: u for u in data["users"]}
+    assert by_id["1111aaaa"]["ps5_save_count"] == 0
+    assert by_id["2222bbbb"]["ps5_save_count"] == 2
+    assert by_id["2222bbbb"]["title_ids"] == ["PPSA38500"]
+    assert by_id["3333cccc"]["ps5_save_count"] == 0

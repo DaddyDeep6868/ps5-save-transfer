@@ -60,6 +60,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     app.state.backup_manager = backup_manager
     app.state.titles_db = titles_db
     app.state.stock_client = stock_client
+    app.state.savemgr_factory = savemgr_factory
     app.state.orchestrator = orchestrator
     app.state.stock_profile_dir = stock_profile_dir
 
@@ -136,13 +137,48 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def discover() -> dict:
         return {"consoles": stock_client.discover_consoles(timeout=2.5)}
 
+    @app.get("/api/modded/users")
+    def modded_users(ip: str = Query(default=""), port: int = Query(default=0)) -> dict:
+        cfg = config_store.load()
+        target_ip = ip.strip() or cfg.modded.ip
+        target_port = port if port > 0 else cfg.modded.savemgr_port
+        if not target_ip:
+            return {"reachable": False, "error": "Enter Modded PS5 IP first.", "users": []}
+        try:
+            sm = app.state.savemgr_factory(target_ip, target_port)
+            users = sm.list_users()
+            saves = sm.list_saves()
+            enriched = []
+            for u in users:
+                uid = str(u.get("id", "")).lower()
+                user_ps5 = [
+                    s
+                    for s in saves
+                    if s.get("type") == "ps5"
+                    and not s.get("backup")
+                    and not s.get("usb")
+                    and str(s.get("uid", "")).lower() == uid
+                ]
+                titles = sorted({str(s.get("title_id", "")).upper() for s in user_ps5 if s.get("title_id")})
+                enriched.append(
+                    {
+                        "id": uid,
+                        "name": u.get("name") or uid,
+                        "ps5_save_count": len(user_ps5),
+                        "title_ids": titles,
+                    }
+                )
+            return {"reachable": True, "users": enriched}
+        except Exception as exc:
+            return {"reachable": False, "error": str(exc), "users": []}
+
     @app.get("/api/modded/saves")
     def modded_saves() -> dict:
         cfg = config_store.load()
         if not cfg.modded.ip:
             return {"reachable": False, "users": [], "saves": []}
         try:
-            sm = savemgr_factory(cfg.modded.ip, cfg.modded.savemgr_port)
+            sm = app.state.savemgr_factory(cfg.modded.ip, cfg.modded.savemgr_port)
             users = sm.list_users()
             uid = cfg.modded.user_id_hex or (users[0]["id"] if len(users) == 1 else "")
             saves = sm.list_user_ps5_saves(uid) if uid else []
