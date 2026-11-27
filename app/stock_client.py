@@ -189,7 +189,9 @@ class StockClient:
         oracle_port: int,
         stock_profile_dir: Path,
         decimal_aid: str,
+        attempt_hex: str,
         target_title_id: str | None = None,
+        target_user_id_hex: str = "",
         hardware_id: int = 0,
         on_event: Callable[[dict], None] | None = None,
         cancel_event: threading.Event | None = None,
@@ -252,7 +254,8 @@ class StockClient:
                 if etype == "log":
                     msg = str(evt.get("message", ""))
                     if "body firmware:" in msg:
-                        firmware = msg.split("body firmware:")[-1].strip()
+                        fw_raw = msg.split("body firmware:")[-1].strip()
+                        firmware = fw_raw[2:] if fw_raw.lower().startswith("0x") else fw_raw
                     _emit({"type": "log", "message": msg})
                 elif etype == "status":
                     _emit({"type": "log", "message": str(evt.get("message", ""))})
@@ -267,14 +270,26 @@ class StockClient:
                 elif etype == "entries":
                     if target_title_id:
                         want = target_title_id.strip().upper()
+                        owner_uid = (
+                            target_user_id_hex.strip().lower()
+                            or (self.resolve_user_for_account(stock_profile_dir, attempt_hex) or "").lower()
+                        )
                         matching = [
                             int(e["id"])
                             for e in evt.get("entries", [])
                             if e.get("kind") == "save"
                             and str(e.get("title", "")).upper() == want
+                            and (not owner_uid or str(e.get("owner", "")).lower() == owner_uid)
                         ]
                         selected_ids = matching
                         found = len(matching) > 0
+                        if found:
+                            _emit(
+                                {
+                                    "type": "log",
+                                    "message": f"Matched Stock save entry {matching} for user {owner_uid or 'any'} ({want})",
+                                }
+                            )
                 elif etype == "ready":
                     if not finish_sent:
                         if selected_ids and not downloaded_done:
@@ -321,6 +336,7 @@ class StockClient:
         stock_profile_dir: Path,
         account_id_hex: str,
         target_title_id: str | None = None,
+        target_user_id_hex: str = "",
         hardware_id: int = 0,
         on_event: Callable[[dict], None] | None = None,
         cancel_event: threading.Event | None = None,
@@ -340,7 +356,9 @@ class StockClient:
                 oracle_port=oracle_port,
                 stock_profile_dir=stock_profile_dir,
                 decimal_aid=primary_decimal,
+                attempt_hex=canonical_hex,
                 target_title_id=target_title_id,
+                target_user_id_hex=target_user_id_hex,
                 hardware_id=hardware_id,
                 on_event=on_event,
                 cancel_event=cancel_event,
@@ -365,7 +383,9 @@ class StockClient:
                     oracle_port=oracle_port,
                     stock_profile_dir=stock_profile_dir,
                     decimal_aid=reversed_decimal,
+                    attempt_hex=reversed_hex,
                     target_title_id=target_title_id,
+                    target_user_id_hex=target_user_id_hex,
                     hardware_id=hardware_id,
                     on_event=on_event,
                     cancel_event=cancel_event,
@@ -390,6 +410,7 @@ class StockClient:
                 break
 
         downloaded_files: list[Path] = []
+        seen_names: set[str] = set()
         if found and selected_ids:
             for entry_id in selected_ids:
                 _, entry = dt_layout.read_manifest_entry(stock_profile_dir, entry_id)
@@ -397,6 +418,11 @@ class StockClient:
                     p = dt_layout.existing_payload(stock_profile_dir, entry_id, item)
                     if p is None:
                         raise StockClientError(f"Downloaded file missing on disk: {item.get('file')}")
+                    if p.name in seen_names:
+                        raise StockClientError(
+                            f"Duplicate save filename {p.name!r} across multiple Stock entries ({selected_ids})"
+                        )
+                    seen_names.add(p.name)
                     downloaded_files.append(p)
 
         return StockDownloadResult(
@@ -470,7 +496,10 @@ class StockClient:
             "DT_LOG": str(log_file),
         }
         if system_version:
-            env_extra["DT_SYSTEM_VERSION"] = system_version
+            clean_ver = system_version.strip()
+            if clean_ver.lower().startswith("0x"):
+                clean_ver = clean_ver[2:]
+            env_extra["DT_SYSTEM_VERSION"] = clean_ver
 
         proc = subprocess.Popen(
             [self.python_bin, "-u", "-m", "poc.dt_source"],

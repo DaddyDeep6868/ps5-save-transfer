@@ -131,7 +131,7 @@ class _FakeStockClient(StockClient):
     def check_upload_ports_available(self, cmd_port=1004, data_port=1005, disc_port=1006):
         return True, "OK"
 
-    def run_stock_browse_or_download(self, stock_ip, oracle_host, oracle_port, stock_profile_dir, account_id_hex, target_title_id=None, hardware_id=0, on_event=None, cancel_event=None):
+    def run_stock_browse_or_download(self, stock_ip, oracle_host, oracle_port, stock_profile_dir, account_id_hex, target_title_id=None, target_user_id_hex="", hardware_id=0, on_event=None, cancel_event=None):
         self.browse_calls += 1
         if target_title_id and target_title_id in self.stock_saves:
             out_dir = Path(stock_profile_dir) / "Saves" / "18c60ea2" / target_title_id

@@ -98,8 +98,12 @@ import json, sys
 from pathlib import Path
 opts = json.loads(sys.stdin.readline())
 assert opts["accountId"] == "5879703060196823346"
+print(json.dumps({"type": "log", "message": "Protocol version: 0x140; body firmware: 0x14230000"}), flush=True)
 print(json.dumps({"type": "powerRequired", "message": "Press power"}), flush=True)
-print(json.dumps({"type": "entries", "entries": [{"id": 77, "kind": "save", "title": "PPSA01547"}]}), flush=True)
+print(json.dumps({"type": "entries", "entries": [
+    {"id": 77, "kind": "save", "title": "PPSA01547", "owner": "18c60ea2"},
+    {"id": 156, "kind": "save", "title": "PPSA01547", "owner": "18c60eff"},
+]}), flush=True)
 print(json.dumps({"type": "ready"}), flush=True)
 sel = json.loads(sys.stdin.readline())
 assert sel == {"entryIds": [77]}
@@ -158,6 +162,7 @@ print(json.dumps({"type": "done", "consoleDisconnected": True}), flush=True)
     )
     assert res.found is True
     assert res.rebooting is True
+    assert res.firmware == "14230000"
     assert res.user_id_hex == "18c60ea2"
     assert [p.name for p in res.files] == ["sdimg_SLOT0"]
     assert any(e.get("type") == "prompt" and e.get("kind") == "stock_power_download" for e in events)
@@ -170,6 +175,7 @@ def test_run_stock_upload_server_detects_b3_and_94(tmp_path: Path, monkeypatch) 
 import os
 assert os.environ["DT_AUTO_POWER"] == "1"
 assert os.environ["DT_UPLOAD_KIND"] == "save"
+assert os.environ["DT_SYSTEM_VERSION"] == "14230000"
 print("[tcp] source listening on 1004; select PS5SaveTransfer on the PS5", flush=True)
 print("[cmd] response complete cmd=0xb3", flush=True)
 print("[cmd] response complete cmd=0x94", flush=True)
@@ -207,6 +213,7 @@ print("[cmd] response complete cmd=0x94", flush=True)
         tmp_path / "manifest.json",
         "192.168.1.60",
         9022,
+        system_version="0x14230000",
         on_event=events.append,
         cancel_event=threading.Event(),
     )
