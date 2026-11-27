@@ -1,0 +1,435 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+
+VENDOR_GARLIC_ROOT = Path(__file__).resolve().parent.parent / "vendor" / "garlic_transfer"
+if str(VENDOR_GARLIC_ROOT) not in sys.path:
+    sys.path.insert(0, str(VENDOR_GARLIC_ROOT))
+
+from poc import dt_discovery, dt_layout, dt_metadata
+
+
+class StockClientError(RuntimeError):
+    pass
+
+
+@dataclass
+class StockDownloadResult:
+    found: bool
+    user_id_hex: str
+    firmware: str
+    files: list[Path]
+    rebooting: bool = False
+
+
+class StockClient:
+    """Wrapper around vendored GarlicTransfer poc/ modules for Stock PS5 operations."""
+
+    def __init__(
+        self,
+        python_bin: str | None = None,
+        vendor_root: Path = VENDOR_GARLIC_ROOT,
+    ) -> None:
+        self.python_bin = python_bin or sys.executable
+        self.vendor_root = Path(vendor_root)
+
+    def _sub_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = dict(os.environ)
+        existing_pp = env.get("PYTHONPATH", "")
+        vendor_str = str(self.vendor_root)
+        env["PYTHONPATH"] = f"{vendor_str}:{existing_pp}" if existing_pp else vendor_str
+        if extra:
+            env.update(extra)
+        return env
+
+    def discover_consoles(self, timeout: float = 2.5) -> list[dict]:
+        return list(dt_discovery.discover("255.255.255.255", timeout))
+
+    def check_upload_ports_available(
+        self,
+        cmd_port: int = 1004,
+        data_port: int = 1005,
+        disc_port: int = 1006,
+    ) -> tuple[bool, str]:
+        opened: list[socket.socket] = []
+        try:
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            udp.bind(("0.0.0.0", disc_port))
+            opened.append(udp)
+
+            for port in (cmd_port, data_port):
+                tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                tcp.bind(("0.0.0.0", port))
+                opened.append(tcp)
+            return True, "OK"
+        except PermissionError as exc:
+            return (
+                False,
+                f"Permission denied binding Data Transfer ports ({cmd_port}/{data_port}/{disc_port}): {exc}. "
+                "Lower net.inet.ip.portrange.reservedhigh below 1004 or run with sufficient privileges.",
+            )
+        except OSError as exc:
+            return (
+                False,
+                f"Cannot bind Data Transfer ports ({cmd_port}/{data_port}/{disc_port}): {exc}. "
+                "Ensure GarlicTransfer or another transfer process is not already running.",
+            )
+        finally:
+            for s in opened:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def read_stock_profile_inventory(self, stock_profile_dir: Path) -> dict:
+        stock_profile_dir = Path(stock_profile_dir)
+        meta_path = dt_layout.metadata_file(stock_profile_dir)
+        if not meta_path.is_file() or meta_path.stat().st_size == 0:
+            return {"synced": False, "users": [], "saves": []}
+
+        with closing(sqlite3.connect(f"file:{meta_path.resolve()}?mode=ro", uri=True)) as conn:
+            users_rows = conn.execute(
+                "SELECT user_id, user_name, account_id, login_id, online_id, target_owner "
+                "FROM user_info_tbl ORDER BY user_name"
+            ).fetchall()
+            entry_rows = conn.execute(
+                "SELECT id, path, actual_size, target_type FROM dir_entry_info_tbl "
+                "WHERE target_type = 3 ORDER BY id"
+            ).fetchall()
+
+        users = [
+            {
+                "id": f"{uid:08x}",
+                "name": uname or login_id or online_id or f"{uid:08x}",
+                "account_id_hex": f"{acct:016x}" if acct is not None else "",
+                "target_owner": bool(target_owner),
+            }
+            for uid, uname, acct, login_id, online_id, target_owner in users_rows
+        ]
+        saves = []
+        for entry_id, save_path, size, _ in entry_rows:
+            ident = dt_metadata.optional_save_identity(save_path, is_directory=True)
+            if not ident:
+                continue
+            title_id, owner_uid, _ = ident
+            saves.append(
+                {
+                    "id": entry_id,
+                    "title_id": title_id,
+                    "owner": owner_uid,
+                    "size": size,
+                    "path": save_path,
+                }
+            )
+        return {"synced": True, "users": users, "saves": saves}
+
+    def resolve_user_for_account(
+        self,
+        stock_profile_dir: Path,
+        account_id_hex: str,
+    ) -> str | None:
+        target_hex = account_id_hex.strip().lower()
+        inv = self.read_stock_profile_inventory(stock_profile_dir)
+        for u in inv["users"]:
+            if u["account_id_hex"].lower() == target_hex:
+                return u["id"]
+        if len(inv["users"]) == 1:
+            return inv["users"][0]["id"]
+        return None
+
+    def run_stock_browse_or_download(
+        self,
+        stock_ip: str,
+        oracle_host: str,
+        oracle_port: int,
+        stock_profile_dir: Path,
+        account_id_hex: str,
+        target_title_id: str | None = None,
+        hardware_id: int = 0,
+        on_event: Callable[[dict], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> StockDownloadResult:
+        stock_profile_dir = Path(stock_profile_dir)
+        stock_profile_dir.mkdir(parents=True, exist_ok=True)
+        decimal_aid = str(int(account_id_hex.strip(), 16))
+        metadata_only = target_title_id is None
+
+        options = {
+            "oracleHost": oracle_host,
+            "oraclePort": int(oracle_port),
+            "clientHost": stock_ip,
+            "interface": "",
+            "output": str(stock_profile_dir),
+            "accountId": decimal_aid,
+            "hardware": int(hardware_id),
+            "metadataOnly": metadata_only,
+            "waitForSelection": not metadata_only,
+        }
+
+        proc = subprocess.Popen(
+            [self.python_bin, "-u", "-m", "poc.dt_backend", "download", "-"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=self._sub_env(),
+        )
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+
+        proc.stdin.write(json.dumps(options) + "\n")
+        proc.stdin.flush()
+
+        firmware = ""
+        selected_ids: list[int] = []
+        found = False
+        downloaded_done = False
+        finish_sent = False
+        rebooting = False
+        last_error: str | None = None
+
+        def _emit(evt: dict) -> None:
+            if on_event:
+                on_event(evt)
+
+        try:
+            for raw_line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    proc.terminate()
+                    raise StockClientError("Stock PS5 download canceled")
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    evt = json.loads(line)
+                except json.JSONDecodeError:
+                    _emit({"type": "log", "message": line})
+                    continue
+
+                etype = evt.get("type")
+                if etype == "log":
+                    msg = str(evt.get("message", ""))
+                    if "body firmware:" in msg:
+                        firmware = msg.split("body firmware:")[-1].strip()
+                    _emit({"type": "log", "message": msg})
+                elif etype == "status":
+                    _emit({"type": "log", "message": str(evt.get("message", ""))})
+                elif etype == "powerRequired":
+                    _emit(
+                        {
+                            "type": "prompt",
+                            "kind": "stock_power_download",
+                            "message": "Briefly press the Stock PS5 power button until it beeps, then release.",
+                        }
+                    )
+                elif etype == "entries":
+                    if target_title_id:
+                        want = target_title_id.strip().upper()
+                        matching = [
+                            int(e["id"])
+                            for e in evt.get("entries", [])
+                            if e.get("kind") == "save"
+                            and str(e.get("title", "")).upper() == want
+                        ]
+                        selected_ids = matching
+                        found = len(matching) > 0
+                elif etype == "ready":
+                    if not finish_sent:
+                        if selected_ids and not downloaded_done:
+                            proc.stdin.write(json.dumps({"entryIds": selected_ids}) + "\n")
+                            proc.stdin.flush()
+                        else:
+                            proc.stdin.write(json.dumps({"action": "finish"}) + "\n")
+                            proc.stdin.flush()
+                            finish_sent = True
+                            rebooting = True
+                elif etype == "downloaded":
+                    downloaded_done = True
+                    if not finish_sent:
+                        proc.stdin.write(json.dumps({"action": "finish"}) + "\n")
+                        proc.stdin.flush()
+                        finish_sent = True
+                        rebooting = True
+                elif etype == "done":
+                    if evt.get("consoleDisconnected"):
+                        rebooting = True
+                    break
+                elif etype == "error":
+                    last_error = str(evt.get("message", "Unknown dt_backend error"))
+
+            rc = proc.wait(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+        if last_error or rc != 0:
+            raise StockClientError(last_error or f"dt_backend exited with code {rc}")
+
+        resolved_uid = self.resolve_user_for_account(stock_profile_dir, account_id_hex) or ""
+        downloaded_files: list[Path] = []
+        if found and selected_ids:
+            for entry_id in selected_ids:
+                _, entry = dt_layout.read_manifest_entry(stock_profile_dir, entry_id)
+                for item in entry["files"]:
+                    p = dt_layout.existing_payload(stock_profile_dir, entry_id, item)
+                    if p is None:
+                        raise StockClientError(f"Downloaded file missing on disk: {item.get('file')}")
+                    downloaded_files.append(p)
+
+        return StockDownloadResult(
+            found=found,
+            user_id_hex=resolved_uid,
+            firmware=firmware,
+            files=downloaded_files,
+            rebooting=rebooting,
+        )
+
+    def stage_external_upload(
+        self,
+        staging_dir: Path,
+        stock_profile_dir: Path,
+        user_id_hex: str,
+        title_id: str,
+        containers_dir: Path,
+    ) -> tuple[Path, Path]:
+        staging_dir = Path(staging_dir)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        assets_dir = staging_dir / "assets"
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        out_db = staging_dir / "generated-metadata.db"
+        out_manifest = staging_dir / "generated-upload-manifest.json"
+
+        source_meta = dt_layout.metadata_file(Path(stock_profile_dir))
+        if not source_meta.is_file():
+            raise StockClientError(
+                "Stock PS5 profile metadata.db not found; run 'Sync Stock Profile' first."
+            )
+
+        dt_metadata.create_external_save(
+            output=out_db,
+            user_id=user_id_hex.strip().lower(),
+            title_id=title_id.strip().upper(),
+            image_path=Path(containers_dir),
+            assets=assets_dir,
+            manifest_output=out_manifest,
+            source_metadata=source_meta,
+        )
+        return out_db, out_manifest
+
+    def run_stock_upload_server(
+        self,
+        staging_dir: Path,
+        metadata_db: Path,
+        manifest_json: Path,
+        oracle_host: str,
+        oracle_port: int,
+        display_name: str = "PS5SaveTransfer",
+        system_version: str = "",
+        on_event: Callable[[dict], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        timeout: float = 1800.0,
+    ) -> bool:
+        staging_dir = Path(staging_dir)
+        assets_dir = staging_dir / "assets"
+        log_file = staging_dir / "dt-source.log"
+
+        env_extra = {
+            "DT_METADATA": str(metadata_db),
+            "DT_MANIFEST": str(manifest_json),
+            "DT_ASSETS": str(assets_dir),
+            "DT_UPLOAD_KIND": "save",
+            "DT_AUTO_POWER": "1",
+            "DT_EXIT_ON_EOF": "1",
+            "DT_ORACLE_HOST": oracle_host,
+            "DT_ORACLE_PORT": str(int(oracle_port)),
+            "DT_HOST_NAME": display_name,
+            "DT_LOG": str(log_file),
+        }
+        if system_version:
+            env_extra["DT_SYSTEM_VERSION"] = system_version
+
+        proc = subprocess.Popen(
+            [self.python_bin, "-u", "-m", "poc.dt_source"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=self._sub_env(env_extra),
+        )
+        assert proc.stdout is not None
+
+        completed = False
+        saw_b3 = False
+        saw_94 = False
+        error_msg: str | None = None
+        deadline = time.monotonic() + timeout
+
+        def _reader() -> None:
+            nonlocal completed, saw_b3, saw_94, error_msg
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if on_event:
+                    on_event({"type": "log", "message": line})
+                lower = line.lower()
+                if "response complete cmd=0xb3" in lower or "[data] cmd=0xb3" in lower:
+                    saw_b3 = True
+                if "response complete cmd=0x94" in lower:
+                    saw_94 = True
+                if saw_94 or (saw_b3 and "session ended" in lower):
+                    completed = True
+                    return
+                if "session ended:" in lower and not saw_b3:
+                    error_msg = line
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+
+        try:
+            while t.is_alive():
+                if cancel_event and cancel_event.is_set():
+                    raise StockClientError("Stock PS5 upload canceled")
+                if time.monotonic() > deadline:
+                    raise StockClientError("Stock PS5 upload timed out")
+                if proc.poll() is not None:
+                    break
+                t.join(timeout=0.25)
+
+            t.join(timeout=1.0)
+            if error_msg and not completed:
+                raise StockClientError(f"Stock upload disconnected before completion: {error_msg}")
+            if not completed:
+                rc = proc.poll()
+                raise StockClientError(
+                    f"Stock upload source exited unexpectedly (code={rc}) before 0x94 completion"
+                )
+            return True
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()

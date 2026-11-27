@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>PS5 Save Transfer</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <h1>PS5 Save Transfer</h1>
+    </div>
+    <div class="health-bar" id="healthBar">
+      <span class="pill" id="pillSavemgr">SaveMgr: …</span>
+      <span class="pill" id="pillWorker">Worker: …</span>
+      <span class="pill" id="pillStock">Stock Profile: …</span>
+      <button class="btn small secondary" id="btnSyncStock" type="button">Sync Stock Profile</button>
+    </div>
+  </header>
+
+  <section id="pendingBanner" class="pending-banner hidden"></section>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="transfer" type="button">Transfer</button>
+    <button class="tab" data-tab="backups" type="button">Backups &amp; Revert</button>
+    <button class="tab" data-tab="settings" type="button">Settings</button>
+  </nav>
+
+  <main class="container">
+    <!-- TRANSFER TAB -->
+    <section id="tab-transfer" class="tab-panel active">
+      <div class="card">
+        <h2>1. Direction</h2>
+        <div class="direction-grid">
+          <button class="dir-btn active" id="dirStockToModded" type="button">
+            <strong>Stock → Modded</strong>
+            <span>Pull from Stock PS5, import onto Modded PS5</span>
+          </button>
+          <button class="dir-btn" id="dirModdedToStock" type="button">
+            <strong>Modded → Stock</strong>
+            <span>Pull from Modded PS5, upload to Stock PS5</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>2. Game &amp; Region Pair</h2>
+        <div id="pairList" class="pair-list"></div>
+
+        <details class="other-game" id="otherGameDetails">
+          <summary>Or choose another PS5 game (cross-region, same-region, or unplayed)</summary>
+          <div class="grid-2" style="margin-top:12px;">
+            <div>
+              <label for="stockTitleInput">Stock Title ID (PPSA#####)</label>
+              <input id="stockTitleInput" type="text" placeholder="e.g. PPSA01547" maxlength="9">
+            </div>
+            <div>
+              <label for="moddedTitleInput">Modded Title ID (PPSA#####)</label>
+              <input id="moddedTitleInput" type="text" placeholder="e.g. PPSA38500" maxlength="9">
+            </div>
+          </div>
+          <div class="title-tools">
+            <input id="titleSearchInput" type="search" placeholder="Search game name or PPSA ID in offline titles.db...">
+            <div id="titleSearchResults" class="search-results"></div>
+          </div>
+          <div id="siblingSuggestions" class="sibling-chips"></div>
+        </details>
+
+        <label class="checkbox-row hidden" id="skipStockBackupRow">
+          <input type="checkbox" id="skipStockBackup">
+          <span>Game not yet played on Stock PS5 (skip Stock backup &amp; extra reboot)</span>
+        </label>
+
+        <div class="selected-summary" id="selectedSummary"></div>
+        <button class="btn primary large" id="btnStartTransfer" type="button">Start Transfer</button>
+      </div>
+
+      <div class="card hidden" id="jobCard">
+        <div class="job-head">
+          <h2 id="jobTitle">Transfer Progress</h2>
+          <button class="btn small danger" id="btnCancelJob" type="button">Cancel</button>
+        </div>
+        <div id="promptBox" class="prompt-box hidden"></div>
+        <div id="stepList" class="step-list"></div>
+        <details class="log-drawer">
+          <summary>Live technical log</summary>
+          <pre id="jobLog" class="log-output"></pre>
+        </details>
+      </div>
+    </section>
+
+    <!-- BACKUPS & REVERT TAB -->
+    <section id="tab-backups" class="tab-panel">
+      <div class="card">
+        <div class="row-between">
+          <h2>Backups &amp; Revert</h2>
+          <span id="backupDiskUsage" class="muted">0 B used</span>
+        </div>
+        <p class="muted">
+          Pending backups stay locked until you test the save in-game and click <strong>Confirm Working</strong>.
+        </p>
+        <div id="backupList" class="backup-list"></div>
+      </div>
+    </section>
+
+    <!-- SETTINGS TAB -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="card">
+        <div class="row-between">
+          <h2>Console Setup</h2>
+          <button class="btn small secondary" id="btnDiscover" type="button">Discover PS5s on LAN</button>
+        </div>
+        <div id="discoverResults" class="discover-results"></div>
+
+        <div class="grid-2">
+          <fieldset>
+            <legend>Stock PS5 (Official Firmware)</legend>
+            <label for="cfgStockIp">IP Address</label>
+            <input id="cfgStockIp" type="text" placeholder="192.168.1.50">
+            <label for="cfgStockAid">PSN Account ID (16-hex)</label>
+            <input id="cfgStockAid" type="text" maxlength="16">
+            <label for="cfgStockUid">Stock Local User ID (auto-filled by Sync)</label>
+            <input id="cfgStockUid" type="text" placeholder="8-hex (optional)">
+            <label for="cfgStockHw">Hardware ID (0 = auto)</label>
+            <input id="cfgStockHw" type="number" min="0" max="3">
+          </fieldset>
+
+          <fieldset>
+            <legend>Modded PS5 (Jailbroken)</legend>
+            <label for="cfgModdedIp">IP Address</label>
+            <input id="cfgModdedIp" type="text" placeholder="192.168.1.60">
+            <label for="cfgModdedAid">Account ID (16-hex)</label>
+            <input id="cfgModdedAid" type="text" maxlength="16">
+            <label for="cfgModdedUid">Modded User ID (8-hex, auto if 1 user)</label>
+            <input id="cfgModdedUid" type="text" placeholder="8-hex (optional)">
+            <div class="grid-2">
+              <div>
+                <label for="cfgSavemgrPort">SaveMgr Port</label>
+                <input id="cfgSavemgrPort" type="number" min="1" max="65535">
+              </div>
+              <div>
+                <label for="cfgLoaderPort">ELF Loader Port</label>
+                <input id="cfgLoaderPort" type="number" min="1" max="65535">
+              </div>
+            </div>
+          </fieldset>
+        </div>
+
+        <div class="grid-2" style="margin-top:12px;">
+          <div>
+            <label for="cfgKeepConfirmed">Keep last N confirmed backups per game (0–10)</label>
+            <input id="cfgKeepConfirmed" type="number" min="0" max="10">
+          </div>
+          <div>
+            <label for="cfgDisplayName">Stock Upload Display Name</label>
+            <input id="cfgDisplayName" type="text" maxlength="32">
+          </div>
+        </div>
+
+        <button class="btn primary" id="btnSaveSettings" type="button" style="margin-top:14px;">Save Settings</button>
+        <span id="settingsMsg" class="muted" style="margin-left:10px;"></span>
+      </div>
+
+      <div class="card">
+        <h2>Saved Game Pairs</h2>
+        <div id="settingsPairList" class="pair-list"></div>
+        <div class="grid-3" style="margin-top:12px;">
+          <input id="newPairLabel" type="text" placeholder="Label (e.g. Elden Ring)">
+          <input id="newPairStock" type="text" placeholder="Stock PPSA#####" maxlength="9">
+          <input id="newPairModded" type="text" placeholder="Modded PPSA#####" maxlength="9">
+        </div>
+        <button class="btn secondary" id="btnAddPair" type="button" style="margin-top:10px;">Add Game Pair</button>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
