@@ -468,6 +468,38 @@ class TransferOrchestrator:
         threading.Thread(target=_run, daemon=True).start()
         return job_id
 
+    def _stock_upload_steps(
+        self,
+        title_id: str,
+        display_name: str,
+        target_existed: bool,
+        is_revert: bool = False,
+    ) -> list[str]:
+        if target_existed:
+            delete_prefix = (
+                f"Delete the test save for {title_id} first"
+                if is_revert
+                else f"Delete the existing save for {title_id} first (already backed up locally)"
+            )
+            step1 = (
+                f"{delete_prefix}: on your Stock PS5 (signed in as your target user), go to "
+                "Settings → Saved Data and Game/App Settings → Saved Data (PS5) → "
+                "Upload or Delete from Console Storage → Delete → select this game → Delete → OK."
+            )
+        else:
+            step1 = f"No existing save on Stock PS5 for {title_id} — nothing to delete."
+        return [
+            step1,
+            (
+                "Open Data Transfer: Settings → System → System Software → Data Transfer → "
+                f"Continue → select '{display_name}' → check Saved Data → Next → Start Transfer."
+            ),
+            (
+                "Do NOT press the Stock PS5 power button if asked to press the source console's "
+                "power button — your Mac sends it automatically after 1 second."
+            ),
+        ]
+
     def start_modded_to_stock(
         self,
         modded_title_id: str,
@@ -597,10 +629,10 @@ class TransferOrchestrator:
                 )
 
                 self._emit(job_id, {"type": "step", "step": "upload_target", "message": "Waiting for Stock PS5 Data Transfer..."})
-                delete_instruction = (
-                    f"Delete the existing save for {stock_title_id} on your Stock PS5 first (safe — backed up locally). "
-                    if target_existed
-                    else f"No existing save on Stock PS5 for {stock_title_id} — nothing to delete. "
+                upload_steps = self._stock_upload_steps(
+                    title_id=stock_title_id,
+                    display_name=cfg.upload_display_name,
+                    target_existed=target_existed,
                 )
                 self._emit(
                     job_id,
@@ -609,12 +641,8 @@ class TransferOrchestrator:
                         "kind": "stock_upload",
                         "target_existed": target_existed,
                         "display_name": cfg.upload_display_name,
-                        "message": (
-                            f"{delete_instruction}"
-                            f"On Stock PS5: Settings → System → System Software → Data Transfer → Continue → "
-                            f"select '{cfg.upload_display_name}' → Start transfer. "
-                            "Do NOT press the Stock PS5 power button if prompted — your Mac sends it automatically."
-                        ),
+                        "steps": upload_steps,
+                        "message": " ".join(upload_steps),
                     },
                 )
 
@@ -702,6 +730,12 @@ class TransferOrchestrator:
                         title_id=manifest.dst_title_id,
                         containers_dir=target_dir,
                     )
+                    revert_steps = self._stock_upload_steps(
+                        title_id=manifest.dst_title_id,
+                        display_name=cfg.upload_display_name,
+                        target_existed=True,
+                        is_revert=True,
+                    )
                     self._emit(
                         job_id,
                         {
@@ -709,11 +743,8 @@ class TransferOrchestrator:
                             "kind": "stock_upload",
                             "target_existed": True,
                             "display_name": cfg.upload_display_name,
-                            "message": (
-                                f"Delete the test save for {manifest.dst_title_id} on Stock PS5, then open "
-                                f"Data Transfer → Continue → select '{cfg.upload_display_name}' → Start transfer. "
-                                "Do NOT press the Stock PS5 power button."
-                            ),
+                            "steps": revert_steps,
+                            "message": " ".join(revert_steps),
                         },
                     )
                     self.stock_client.run_stock_upload_server(

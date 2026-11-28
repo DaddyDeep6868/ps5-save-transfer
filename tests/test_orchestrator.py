@@ -285,6 +285,9 @@ def test_modded_to_stock_unplayed_skip_guard_and_revert(tmp_path: Path) -> None:
     assert h_full[-1]["type"] == "done"
     assert stock.browse_calls == 1
     assert stock.upload_calls[-1]["files"] == {"sdimg_MAIN": b"ENC|PPSA01547|5198e6c7ffcf1132|MOD_DATA"}
+    upload_prompts = [e for e in h_full if e.get("type") == "prompt" and e.get("kind") == "stock_upload"]
+    assert len(upload_prompts) == 1
+    assert any("Upload or Delete from Console Storage" in s for s in upload_prompts[0]["steps"])
 
     bundle_id = h_full[-1]["bundle_id"]
     j_rev = orch.start_revert_backup(bundle_id)

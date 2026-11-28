@@ -324,11 +324,39 @@ function attachJobStream(jobId, title) {
       const p = $("promptBox");
       p.classList.remove("hidden", "upload-warn");
       if (msg.kind === "stock_upload") p.classList.add("upload-warn");
-      p.innerHTML = `<strong>Action Required on Stock PS5:</strong><br>${msg.message}`;
+      p.replaceChildren();
+      const heading = document.createElement("strong");
+      heading.textContent = "Action Required on Stock PS5:";
+      p.appendChild(heading);
+
+      if (Array.isArray(msg.steps) && msg.steps.length) {
+        const list = document.createElement("ol");
+        list.className = "prompt-steps";
+        for (const stepText of msg.steps) {
+          const li = document.createElement("li");
+          li.textContent = stepText;
+          list.appendChild(li);
+        }
+        p.appendChild(list);
+      } else {
+        const body = document.createElement("p");
+        body.className = "prompt-msg";
+        body.textContent = msg.message || "";
+        p.appendChild(body);
+      }
+
       if (msg.kind === "stock_power_on") {
-        p.innerHTML += `<div style="margin-top:10px;"><button class="btn small primary" id="btnPromptCheckNow" type="button">Check Now</button></div>`;
-        $("btnPromptCheckNow").onclick = () =>
+        const wrap = document.createElement("div");
+        wrap.style.marginTop = "10px";
+        const btn = document.createElement("button");
+        btn.className = "btn small primary";
+        btn.id = "btnPromptCheckNow";
+        btn.type = "button";
+        btn.textContent = "Check Now";
+        btn.onclick = () =>
           api(`/api/jobs/${encodeURIComponent(jobId)}/retry`, { method: "POST" }).catch(() => {});
+        wrap.appendChild(btn);
+        p.appendChild(wrap);
       }
     } else if (msg.type === "prompt_clear") {
       $("promptBox").classList.add("hidden");
