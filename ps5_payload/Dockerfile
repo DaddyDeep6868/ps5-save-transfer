@@ -1,7 +1,7 @@
 FROM ubuntu:24.04
 
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \
-    make xxd unzip ca-certificates curl \
+    make xxd unzip ca-certificates curl python3 \
     clang-18 llvm-18 lld-18 \
  && ln -sf /usr/bin/clang-18 /usr/bin/clang \
  && ln -sf /usr/bin/llvm-config-18 /usr/bin/llvm-config \

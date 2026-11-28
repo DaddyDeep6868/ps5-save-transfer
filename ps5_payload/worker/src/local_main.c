@@ -135,6 +135,10 @@ static int local_derive(const uint8_t input[32], uint8_t output[40]) {
     return result;
 }
 
+int ps5st_ppr_derive(const uint8_t input[32], uint8_t output[40]) {
+    return local_derive(input, output);
+}
+
 // Function Oracle Transfer
 static int local_bytes(int client, uint8_t *buffer, size_t length, int writing) {
     size_t done = 0;

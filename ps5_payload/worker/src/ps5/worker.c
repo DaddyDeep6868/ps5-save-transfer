@@ -171,11 +171,17 @@ static tcp_conn_t *g_tcp = NULL;
 /* ── Worker API helpers ────────────────────────────────────────── */
 
 static char g_last_error[2048];
+static int g_direct_mode = 0;
 
 static void worker_log(worker_config_t *cfg, const char *job_id,
                        const char *level, const char *msg) {
     if (strcmp(level, "ERROR") == 0)
         snprintf(g_last_error, sizeof(g_last_error), "%s", msg);
+
+    if (g_direct_mode) {
+        garlic_log("[direct:%s] %s: %s\n", job_id, level, msg);
+        return;
+    }
 
     if (g_transport_mode == 1 && g_tcp) {
         char body[4096];
@@ -207,6 +213,7 @@ static void worker_logf(worker_config_t *cfg, const char *job_id,
 
 static void worker_set_status(worker_config_t *cfg, const char *job_id,
                               const char *status, const char *error) {
+    if (g_direct_mode) return;
     if (g_transport_mode == 1 && g_tcp) {
         char body[4096];
         char encoded[3072];
@@ -328,6 +335,11 @@ static int flatten_single_save_directory(const char *files_dir, char *save_name,
 
 static int worker_download_files(worker_config_t *cfg, const char *job_id,
                                  const char *work_dir, char *save_name, size_t save_name_size) {
+    if (g_direct_mode) {
+        char files_dir[MAX_PATH_LEN];
+        snprintf(files_dir, sizeof(files_dir), "%s/files", work_dir);
+        return flatten_single_save_directory(files_dir, save_name, save_name_size) < 0 ? -1 : 0;
+    }
     char zip_path[MAX_PATH_LEN];
     snprintf(zip_path, sizeof(zip_path), "%s/files.zip", work_dir);
 
@@ -851,17 +863,19 @@ static int process_decrypt(worker_config_t *cfg, const char *job_id,
         return -1;
     }
 
-    /* Zip and upload */
-    worker_log(cfg, job_id, "INFO", "Uploading result...");
-    char result_zip[MAX_PATH_LEN];
-    snprintf(result_zip, sizeof(result_zip), "%s/result.zip", work_dir);
-    if (zip_create_from_dir(result_dir, result_zip) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to create result ZIP");
-        return -1;
-    }
-    if (worker_upload_result(cfg, job_id, result_zip) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to upload result");
-        return -1;
+    /* Zip and upload (skipped in direct in-process mode) */
+    if (!g_direct_mode) {
+        worker_log(cfg, job_id, "INFO", "Uploading result...");
+        char result_zip[MAX_PATH_LEN];
+        snprintf(result_zip, sizeof(result_zip), "%s/result.zip", work_dir);
+        if (zip_create_from_dir(result_dir, result_zip) < 0) {
+            worker_log(cfg, job_id, "ERROR", "Failed to create result ZIP");
+            return -1;
+        }
+        if (worker_upload_result(cfg, job_id, result_zip) < 0) {
+            worker_log(cfg, job_id, "ERROR", "Failed to upload result");
+            return -1;
+        }
     }
 
     worker_logf(cfg, job_id, "INFO", "Decrypted %d save(s)", processed);
@@ -1403,16 +1417,18 @@ static int process_encrypt(worker_config_t *cfg, const char *job_id,
         unlink(src_bin);
     }
 
-    worker_log(cfg, job_id, "INFO", "Uploading result...");
-    char result_zip[MAX_PATH_LEN];
-    snprintf(result_zip, sizeof(result_zip), "%s/result.zip", work_dir);
-    if (zip_create_from_dir(result_dir, result_zip) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to create result ZIP");
-        return -1;
-    }
-    if (worker_upload_result(cfg, job_id, result_zip) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to upload result");
-        return -1;
+    if (!g_direct_mode) {
+        worker_log(cfg, job_id, "INFO", "Uploading result...");
+        char result_zip[MAX_PATH_LEN];
+        snprintf(result_zip, sizeof(result_zip), "%s/result.zip", work_dir);
+        if (zip_create_from_dir(result_dir, result_zip) < 0) {
+            worker_log(cfg, job_id, "ERROR", "Failed to create result ZIP");
+            return -1;
+        }
+        if (worker_upload_result(cfg, job_id, result_zip) < 0) {
+            worker_log(cfg, job_id, "ERROR", "Failed to upload result");
+            return -1;
+        }
     }
 
     worker_log(cfg, job_id, "INFO", "Encrypt complete");
@@ -1574,16 +1590,18 @@ static int process_resign(worker_config_t *cfg, const char *job_id,
         return -1;
     }
 
-    worker_log(cfg, job_id, "INFO", "Uploading result...");
-    char result_zip[MAX_PATH_LEN];
-    snprintf(result_zip, sizeof(result_zip), "%s/result.zip", work_dir);
-    if (zip_create_from_dir(result_dir, result_zip) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to create result ZIP");
-        return -1;
-    }
-    if (worker_upload_result(cfg, job_id, result_zip) < 0) {
-        worker_log(cfg, job_id, "ERROR", "Failed to upload result");
-        return -1;
+    if (!g_direct_mode) {
+        worker_log(cfg, job_id, "INFO", "Uploading result...");
+        char result_zip[MAX_PATH_LEN];
+        snprintf(result_zip, sizeof(result_zip), "%s/result.zip", work_dir);
+        if (zip_create_from_dir(result_dir, result_zip) < 0) {
+            worker_log(cfg, job_id, "ERROR", "Failed to create result ZIP");
+            return -1;
+        }
+        if (worker_upload_result(cfg, job_id, result_zip) < 0) {
+            worker_log(cfg, job_id, "ERROR", "Failed to upload result");
+            return -1;
+        }
     }
 
     worker_logf(cfg, job_id, "INFO", "Resigned %d save(s)", processed);

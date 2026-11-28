@@ -372,12 +372,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "payloads": [
                 {
                     "id": "ps5-save-transfer",
-                    "name": "PS5 Save Transfer (All-in-One)",
+                    "name": "PS5 Save Transfer (Standalone)",
                     "filename": "ps5-save-transfer.elf",
                     "url": f"{base}/api/payload/ps5-save-transfer.elf",
                     "source": "https://github.com/Latif17/ps5-save-transfer",
-                    "description": "All-in-one PS5 save transfer daemon: SaveMgr HTTP (:8082), PPR Key Oracle (:9022), and Save Crypto Worker (:9023).",
-                    "version": "v2.0.0",
+                    "description": "Standalone PS5 Save Transfer web app on port 8082 (Stock <-> Modded transfer UI, backups/revert, offline PS5 titles.db, built-in PPR key oracle, and native save crypto — no PC/Mac required).",
+                    "version": "v3.0.0",
                     "last_update": mtime,
                     "category": "Utilities & Tools",
                     "checksum": checksum,

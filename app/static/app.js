@@ -443,9 +443,18 @@ async function loadHealth() {
     const h = await api("/api/health");
     state.health = h;
 
+    const isStandalone = !!h.standalone;
+    $("standaloneBanner").classList.toggle("hidden", !isStandalone);
+    $("moddedIpWrap").classList.toggle("hidden", isStandalone);
+    $("moddedPortsDetails").classList.toggle("hidden", isStandalone);
+    $("payloadBox").classList.toggle("hidden", isStandalone);
+    if (isStandalone) {
+      $("usbPathInput").placeholder = "/mnt/usb0/PS4/SAVEDATA";
+    }
+
     const pm = $("pillModded");
     if (h.modded.unified_ready) {
-      pm.textContent = "Modded PS5: Ready (All-in-One)";
+      pm.textContent = isStandalone ? "Modded PS5: Ready (On-Console ELF)" : "Modded PS5: Ready (All-in-One)";
       pm.className = "pill ok";
     } else if (h.modded.savemgr_reachable) {
       pm.textContent = "Modded PS5: SaveMgr Up (Auto-Deploy Worker)";
@@ -965,22 +974,25 @@ $("btnDiscover").onclick = async () => {
       state.config.stock.firmware = c.firmware || "";
       $("stockMetaInfo").textContent = `Host ID: ${c.host_id || "—"} · FW: ${c.firmware || "—"}`;
     };
-    const b2 = document.createElement("button");
-    b2.className = "btn small secondary";
-    b2.type = "button";
-    b2.textContent = "Use as Modded";
-    b2.onclick = () => {
-      $("cfgModdedIp").value = c.host;
-      loadModdedUsers();
-    };
-    chip.append(b1, b2);
+    chip.append(b1);
+    if (!state.health?.standalone) {
+      const b2 = document.createElement("button");
+      b2.className = "btn small secondary";
+      b2.type = "button";
+      b2.textContent = "Use as Modded";
+      b2.onclick = () => {
+        $("cfgModdedIp").value = c.host;
+        loadModdedUsers();
+      };
+      chip.append(b2);
+    }
     box.appendChild(chip);
   }
 };
 
 async function loadModdedUsers() {
   const box = $("moddedUserPicker");
-  const ip = $("cfgModdedIp").value.trim();
+  const ip = $("cfgModdedIp").value.trim() || (state.health?.standalone ? "127.0.0.1" : "");
   const port = Number($("cfgSavemgrPort").value || 8082);
   if (!ip) {
     box.replaceChildren();
@@ -1033,5 +1045,8 @@ $("btnLoadModdedUsers").onclick = loadModdedUsers;
 (async function init() {
   await loadConfig();
   await loadHealth();
+  if (state.health?.standalone) {
+    await loadModdedUsers();
+  }
   setDirection("stock_to_modded");
 })();

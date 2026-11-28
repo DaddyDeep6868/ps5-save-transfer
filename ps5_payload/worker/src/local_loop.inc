@@ -86,3 +86,160 @@ void worker_loop_local(int listener) {
         delete_recursive(work_dir);
     }
 }
+
+/* Direct in-process operations for the standalone web server (no TCP/ZIP overhead). */
+static int direct_prepare_workdir(char work_dir[MAX_PATH_LEN], char *err, size_t err_sz) {
+    mkdir("/data/garlic", 0777);
+    mkdir("/data/garlic/local-work", 0777);
+    snprintf(work_dir, MAX_PATH_LEN, "/data/garlic/local-work/direct-XXXXXX");
+    if (!mkdtemp(work_dir)) {
+        if (err && err_sz) snprintf(err, err_sz, "Could not create direct work directory");
+        return -1;
+    }
+    char files_dir[MAX_PATH_LEN];
+    snprintf(files_dir, sizeof(files_dir), "%s/files", work_dir);
+    mkdir(files_dir, 0777);
+    return 0;
+}
+
+int ps5st_worker_decrypt_file(const char *src_container, const char *out_dir,
+                              int include_sce_sys, char *err, size_t err_sz) {
+    char work_dir[MAX_PATH_LEN];
+    if (direct_prepare_workdir(work_dir, err, err_sz) < 0) return -1;
+
+    const char *base = strrchr(src_container, '/');
+    base = base ? base + 1 : src_container;
+    char dst_in[MAX_PATH_LEN];
+    snprintf(dst_in, sizeof(dst_in), "%s/files/%s", work_dir, base);
+    if (copy_file(src_container, dst_in) < 0) {
+        delete_recursive(work_dir);
+        rmdir(work_dir);
+        if (err && err_sz) snprintf(err, err_sz, "Failed staging container for decrypt");
+        return -1;
+    }
+
+    char params[64];
+    snprintf(params, sizeof(params), "{\"include_sce_sys\":%s}", include_sce_sys ? "true" : "false");
+
+    pthread_mutex_lock(local_operation_mutex_ptr);
+    local_credentials_t saved;
+    local_credentials_save(&saved);
+    g_last_error[0] = 0;
+    g_direct_mode = 1;
+    worker_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    int rc = process_decrypt(&cfg, "direct", params, work_dir);
+    g_direct_mode = 0;
+    if (save_is_mounted()) save_unmount();
+    local_credentials_restore(&saved);
+
+    int out_rc = -1;
+    if (rc == 0) {
+        char res_sub[MAX_PATH_LEN];
+        snprintf(res_sub, sizeof(res_sub), "%s/result/%s", work_dir, base);
+        if (copy_dir_recursive(res_sub, out_dir) == 0) out_rc = 0;
+        else if (err && err_sz) snprintf(err, err_sz, "Failed copying decrypted files to output");
+    } else if (err && err_sz) {
+        snprintf(err, err_sz, "%s", g_last_error[0] ? g_last_error : "Local decrypt failed");
+    }
+    pthread_mutex_unlock(local_operation_mutex_ptr);
+
+    delete_recursive(work_dir);
+    rmdir(work_dir);
+    return out_rc;
+}
+
+int ps5st_worker_encrypt_dir(const char *files_dir, const char *savename,
+                             const char *account_id_hex, const char *out_container,
+                             char *err, size_t err_sz) {
+    char work_dir[MAX_PATH_LEN];
+    if (direct_prepare_workdir(work_dir, err, err_sz) < 0) return -1;
+
+    char dst_files[MAX_PATH_LEN];
+    snprintf(dst_files, sizeof(dst_files), "%s/files", work_dir);
+    if (copy_dir_recursive(files_dir, dst_files) < 0) {
+        delete_recursive(work_dir);
+        rmdir(work_dir);
+        if (err && err_sz) snprintf(err, err_sz, "Failed staging files for encrypt");
+        return -1;
+    }
+
+    char params[512];
+    snprintf(params, sizeof(params),
+             "{\"savename\":\"%s\",\"account_id\":\"%s\"}",
+             savename, account_id_hex);
+
+    pthread_mutex_lock(local_operation_mutex_ptr);
+    local_credentials_t saved;
+    local_credentials_save(&saved);
+    g_last_error[0] = 0;
+    g_direct_mode = 1;
+    worker_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    int rc = process_encrypt(&cfg, "direct", params, work_dir, 0);
+    g_direct_mode = 0;
+    if (save_is_mounted()) save_unmount();
+    local_credentials_restore(&saved);
+
+    int out_rc = -1;
+    if (rc == 0) {
+        char res_file[MAX_PATH_LEN];
+        snprintf(res_file, sizeof(res_file), "%s/result/%s", work_dir, savename);
+        if (copy_file(res_file, out_container) == 0) out_rc = 0;
+        else if (err && err_sz) snprintf(err, err_sz, "Failed copying encrypted save to output");
+    } else if (err && err_sz) {
+        snprintf(err, err_sz, "%s", g_last_error[0] ? g_last_error : "Local encrypt failed");
+    }
+    pthread_mutex_unlock(local_operation_mutex_ptr);
+
+    delete_recursive(work_dir);
+    rmdir(work_dir);
+    return out_rc;
+}
+
+int ps5st_worker_resign_file(const char *src_container, const char *account_id_hex,
+                             const char *out_container, char *err, size_t err_sz) {
+    char work_dir[MAX_PATH_LEN];
+    if (direct_prepare_workdir(work_dir, err, err_sz) < 0) return -1;
+
+    const char *base = strrchr(src_container, '/');
+    base = base ? base + 1 : src_container;
+    char dst_in[MAX_PATH_LEN];
+    snprintf(dst_in, sizeof(dst_in), "%s/files/%s", work_dir, base);
+    if (copy_file(src_container, dst_in) < 0) {
+        delete_recursive(work_dir);
+        rmdir(work_dir);
+        if (err && err_sz) snprintf(err, err_sz, "Failed staging save for resign");
+        return -1;
+    }
+
+    char params[256];
+    snprintf(params, sizeof(params), "{\"account_id\":\"%s\"}", account_id_hex);
+
+    pthread_mutex_lock(local_operation_mutex_ptr);
+    local_credentials_t saved;
+    local_credentials_save(&saved);
+    g_last_error[0] = 0;
+    g_direct_mode = 1;
+    worker_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    int rc = process_resign(&cfg, "direct", params, work_dir, 0);
+    g_direct_mode = 0;
+    if (save_is_mounted()) save_unmount();
+    local_credentials_restore(&saved);
+
+    int out_rc = -1;
+    if (rc == 0) {
+        char res_file[MAX_PATH_LEN];
+        snprintf(res_file, sizeof(res_file), "%s/result/%s", work_dir, base);
+        if (copy_file(res_file, out_container) == 0) out_rc = 0;
+        else if (err && err_sz) snprintf(err, err_sz, "Failed copying resigned save to output");
+    } else if (err && err_sz) {
+        snprintf(err, err_sz, "%s", g_last_error[0] ? g_last_error : "Local resign failed");
+    }
+    pthread_mutex_unlock(local_operation_mutex_ptr);
+
+    delete_recursive(work_dir);
+    rmdir(work_dir);
+    return out_rc;
+}

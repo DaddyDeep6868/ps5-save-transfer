@@ -6,11 +6,13 @@ on:
     tags: ['v*']
     paths:
       - 'ps5_payload/**'
+      - 'app/static/**'
       - '.github/workflows/build-elf.yml'
   pull_request:
     branches: [main]
     paths:
       - 'ps5_payload/**'
+      - 'app/static/**'
   workflow_dispatch:
 
 permissions:
@@ -26,7 +28,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            make xxd unzip ca-certificates curl \
+            make xxd unzip ca-certificates curl python3 \
             clang-18 llvm-18 lld-18
           sudo ln -sf /usr/bin/llvm-objcopy-18 /usr/bin/llvm-objcopy
           sudo ln -sf /usr/bin/ld.lld-18 /usr/bin/ld.lld

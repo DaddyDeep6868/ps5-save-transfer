@@ -50,7 +50,19 @@
 #define GARLIC_VERSION "unversioned"
 #endif
 
+#include "../../transfer/ps5st_http.h"
+#include "../../transfer/ps5st_jobs.h"
+#include "../../transfer/ps5st_platform.h"
+
 extern int ps5st_worker_start(pthread_mutex_t *shared_mtx);
+extern int ps5st_ppr_derive(const uint8_t in32[32], uint8_t out40[40]);
+extern int ps5st_worker_decrypt_file(const char *src_container, const char *out_dir,
+                                     int include_sce_sys, char *err, size_t err_sz);
+extern int ps5st_worker_encrypt_dir(const char *files_dir, const char *savename,
+                                    const char *account_id_hex, const char *out_container,
+                                    char *err, size_t err_sz);
+extern int ps5st_worker_resign_file(const char *src_container, const char *account_id_hex,
+                                    const char *out_container, char *err, size_t err_sz);
 
  /* ── SDK imports ────────────────────────────────────────────────── */
 
@@ -4964,10 +4976,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
  }
 
  /* ── Embedded Web UI (generated from src/ui.html via xxd -i) ──── */
- #include "ui.h"
-
- /* ── Request handler ────────────────────────────────────────────── */
- static void handle_request_inner(int sock, char *iobuf, char *req, int n);
+ /* Legacy Garlic UI (ui.h) replaced by PS5 Save Transfer embedded UI */
 
  static void cloud_begin_upload_title(int sock, const char *url) {
      char tid[64] = {0};
@@ -5113,7 +5122,6 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      }
      if(!strstr(req,"\r\n\r\n")){close(sock);return NULL;}
 
-     /* Serve static HTML without lock */
      char method[8] = {0}, url[2048] = {0};
      sscanf(req, "%7s %2047s", method, url);
      if(garlic_lifecycle_http(sock,method,url,req,(size_t)n))return NULL;
@@ -5123,259 +5131,410 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          close(sock);
          return NULL;
      }
-     if (strcmp(method, "GET") == 0 && (strcmp(url, "/") == 0 || strcmp(url, "/index.html") == 0)) {
-         http_send(sock, "200 OK", "text/html", (const char *)src_ui_html, src_ui_html_len);
-         close(sock);
-         return NULL;
-     }
-     /* Favicon — return 404 immediately without lock */
-     if (strcmp(method, "GET") == 0 && strcmp(url, "/favicon.ico") == 0) {
-         http_send(sock, "404 Not Found", "text/plain", "", 0);
-         close(sock);
-         return NULL;
-     }
-     /* Only /api/ requests should proceed — reject anything else without lock */
-     if (strncmp(url, "/api/", 5) != 0) {
-         http_send(sock, "404 Not Found", "text/plain", "Not found", 9);
-         close(sock);
-         return NULL;
-     }
 
-     /* Tagged jobs, including stale or malformed IDs, must be checked before
-      * any native or read-only fast path can bypass their job restrictions. */
-     uint64_t early_job_id = 0;
-     if (garlic_transfer_header(req,(size_t)n,&early_job_id) != 0) goto mounted_file_request;
-
-     /* Read-only file download — no lock needed */
-     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/download_file", 18) == 0) {
-         if (!g_mounted) { http_json(sock, "{\"error\":\"No save mounted\"}"); close(sock); return NULL; }
-         char fname[512] = {0};
-         char *np = strstr(url, "name=");
-         if (np) {
-             strncpy(fname, np + 5, sizeof(fname) - 1);
-             char *r = fname, *w = fname;
-             while (*r && *r != '&') {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         if (!fname[0]) { http_json(sock, "{\"error\":\"Missing name\"}"); close(sock); return NULL; }
-         if (ps5param_is_sfo_name(fname)) goto mounted_file_request;
-         char filepath[MAX_PATH_LEN];
-         snprintf(filepath, sizeof(filepath), "%s/%s", g_mount_point, fname);
-         struct stat st;
-         if (stat(filepath, &st) < 0 || !S_ISREG(st.st_mode)) {
-             http_json(sock, "{\"error\":\"File not found\"}"); close(sock); return NULL;
-         }
-         int fd = open(filepath, O_RDONLY);
-         if (fd < 0) { http_json(sock, "{\"error\":\"Cannot read file\"}"); close(sock); return NULL; }
-         const char *bname = strrchr(fname, '/');
-         bname = bname ? bname + 1 : fname;
-         long long send_len = (long long)st.st_size;
-         char hdr[1024];
-         int hlen = snprintf(hdr, sizeof(hdr),
-             "HTTP/1.1 200 OK\r\n"
-             "Content-Type: application/octet-stream\r\n"
-             "Content-Disposition: attachment; filename=\"%s\"\r\n"
-             "Content-Length: %lld\r\n"
-             "Access-Control-Allow-Origin: *\r\n"
-             "Connection: close\r\n\r\n", bname, send_len);
-         send(sock, hdr, hlen, 0);
-         /* Stream read→send */
-         char *buf = malloc(BUF_SIZE);
-         if (buf) {
-             ssize_t nr;
-             while ((nr = read(fd, buf, BUF_SIZE)) > 0) {
-                 ssize_t off = 0;
-                 while (off < nr) {
-                     ssize_t s = send(sock, buf + off, nr - off, 0);
-                     if (s <= 0) goto dl_done;
-                     off += s;
-                 }
-             }
-             dl_done:
-             free(buf);
-         }
-         close(fd);
-         close(sock);
-         return NULL;
-     }
-
-     /* Read-only editor read — no lock needed (reads from server buffer) */
-     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/editor/read", 16) == 0) {
-         if (!g_ed_buf) { http_json(sock, "{\"error\":\"No file open\"}"); close(sock); return NULL; }
-         size_t off = 0, len = 4096;
-         char *op = strstr(url, "offset=");
-         char *lp = strstr(url, "length=");
-         if (op) off = strtoul(op + 7, NULL, 10);
-         if (lp) len = strtoul(lp + 7, NULL, 10);
-         if (off >= g_ed_size) { http_send(sock, "200 OK", "application/octet-stream", "", 0); close(sock); return NULL; }
-         if (off + len > g_ed_size) len = g_ed_size - off;
-         http_send(sock, "200 OK", "application/octet-stream", g_ed_buf + off, len);
-         close(sock);
-         return NULL;
-     }
-
-     /* Editor status — no lock needed */
-     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/editor/status", 18) == 0) {
-         char json[512];
-         snprintf(json, sizeof(json), "{\"open\":%s,\"name\":\"%s\",\"size\":%zu,\"dirty\":%s}",
-             g_ed_buf ? "true" : "false", g_ed_name, g_ed_size, g_ed_dirty ? "true" : "false");
-         http_json(sock, json);
-         close(sock);
-         return NULL;
-     }
-
-     /* Cloud endpoints stay responsive while a background upload runs */
-     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/cloud/status") == 0) {
-         cloud_send_status(sock);
-         close(sock);
-         return NULL;
-     }
-
-     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/cloud/test_ftp") == 0) {
-         cloud_send_test_ftp(sock);
-         close(sock);
-         return NULL;
-     }
-
-     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/settings/cloud") == 0) {
-         cloud_send_settings(sock);
-         close(sock);
-         return NULL;
-     }
-
-     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/settings/cloud/oauth") == 0) {
-         cloud_send_oauth_settings(sock);
-         close(sock);
-         return NULL;
-     }
-
-     if (strcmp(method, "POST") == 0 && strcmp(url, "/api/settings/cloud") == 0) {
-         char *iobuf = malloc(BUF_SIZE);
-         if (iobuf) {
-             cloud_handle_settings_post(sock, iobuf, req, n);
-             free(iobuf);
-         }
-         close(sock);
-         return NULL;
-     }
-
-     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/upload_title", 23) == 0) {
-         cloud_begin_upload_title(sock, url);
-         close(sock);
-         return NULL;
-     }
-
-     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/upload", 17) == 0) {
-         cloud_begin_upload_save(sock, url);
-         close(sock);
-         return NULL;
-     }
-
-     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/cloud/auto_status") == 0) {
-         cloud_send_auto_status(sock);
-         close(sock);
-         return NULL;
-     }
-
-     if (strcmp(method, "POST") == 0 && strcmp(url, "/api/cloud/auto_scan") == 0) {
-         http_json(sock, "{\"ok\":true,\"message\":\"Auto backup uses game-close detection only\"}");
-         close(sock);
-         return NULL;
-     }
-
-     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/cloud/queue") == 0) {
-         cloud_send_queue(sock);
-         close(sock);
-         return NULL;
-     }
-
-     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/queue_download", 25) == 0) {
-         char id[256] = {0};
-         char *ip = strstr(url, "id=");
-         if (ip) url_param_decode(ip + 3, id, sizeof(id));
-         cloud_queue_download(sock, id);
-         close(sock);
-         return NULL;
-     }
-
-     if (strcmp(method, "POST") == 0 && strncmp(url, "/api/cloud/queue_done", 21) == 0) {
-         char id[256] = {0};
-         char *ip = strstr(url, "id=");
-         if (ip) url_param_decode(ip + 3, id, sizeof(id));
-         cloud_queue_done(sock, id);
-         close(sock);
-         return NULL;
-     }
-
- mounted_file_request:;
-     /* Old browser tabs must not start a job for the removed key-only action. */
-     if (!strcmp(url,"/api/transfer_begin?kind=key") ||
-         !strncmp(url,"/api/export_save_key",20)) {
-         http_json(sock,"{\"error\":\"Standalone key recovery is not available in this build\"}");
-         close(sock);return NULL;
-     }
-     uint64_t job_id=0;
-     int tagged=garlic_transfer_header(req,(size_t)n,&job_id);
-     if(tagged<0){http_json(sock,"{\"error\":\"Invalid transfer ID\"}");close(sock);return NULL;}
-     if(!strcmp(method,"POST")&&!strcmp(url,"/api/transfer_begin")){
-         uint64_t id=0;char json[128];
-         int opened = garlic_transfer_begin(&g_transfer,&id);
-         if(opened){
-             snprintf(json,sizeof(json),"{\"ok\":true,\"id\":\"%016llx\"}",(unsigned long long)id);http_json(sock,json);
-         }else http_json(sock,"{\"error\":\"Another Encrypt/Decrypt job is active or awaiting Cancel cleanup\"}");
-         close(sock);return NULL;
-     }
-     if(!strcmp(method,"POST")&&!strcmp(url,"/api/transfer_cancel")){
-         char error[256]={0},escaped[512],json[640];
-         if(tagged!=1||!garlic_transfer_cancel(&g_transfer,job_id)){
-             http_json(sock,"{\"error\":\"No matching transfer to cancel\"}");close(sock);return NULL;
-         }
-         /* Set cancellation and shutdown data sockets BEFORE waiting for the
-          * mount lock. This wakes the worker that may be holding that lock. */
-         pthread_mutex_lock(&g_mtx);
-         int result=-1;
-         result=cleanup_web_transfer_job(&g_transfer,job_id,"/data/save_files",error,sizeof(error));
-         if(!result)garlic_transfer_end(&g_transfer,job_id,1);
-         pthread_mutex_unlock(&g_mtx);
-         if(result){chives_escape(error,escaped,sizeof(escaped));snprintf(json,sizeof(json),"{\"error\":\"%s\"}",escaped);}
-         else snprintf(json,sizeof(json),"{\"ok\":true,\"cancelled\":true}");
-         http_json(sock,json);close(sock);return NULL;
-     }
-     if(!strcmp(method,"POST")&&!strcmp(url,"/api/transfer_end")){
-         pthread_mutex_lock(&g_mtx);
-         int result=tagged==1&&garlic_transfer_allowed(&g_transfer,job_id)&&garlic_transfer_end(&g_transfer,job_id,0);
-         pthread_mutex_unlock(&g_mtx);
-         http_json(sock,result?"{\"ok\":true}":"{\"error\":\"Transfer was cancelled or replaced\"}");close(sock);return NULL;
-     }
-     int job_slot=-1;
-     if(tagged==1&&(job_slot=garlic_transfer_attach(&g_transfer,job_id,sock))<0){
-         http_json(sock,"{\"error\":\"Transfer was cancelled or replaced\"}");close(sock);return NULL;
-     }
-     /* All other requests go through the handler with mutex */
-     char *iobuf = malloc(BUF_SIZE);
-     if(!iobuf){garlic_transfer_detach(&g_transfer,job_slot,job_id,sock);close(sock);return NULL;}
-     pthread_mutex_lock(&g_mtx);
-     if(garlic_lifecycle_stopping())
-         http_json(sock,"{\"error\":\"Garlic SaveMgr is shutting down\"}");
-     else if(tagged==1&&!garlic_transfer_allowed(&g_transfer,job_id))
-         http_json(sock,"{\"error\":\"Transfer was cancelled or replaced\"}");
-     else if(!tagged&&garlic_transfer_busy(&g_transfer)&&strcmp(url,"/api/log"))
-         http_json(sock,"{\"error\":\"Encrypt/Decrypt is active; use its Cancel button first\"}");
-     else handle_request_inner(sock,iobuf,req,n);
-     pthread_mutex_unlock(&g_mtx);
-     free(iobuf);
-     garlic_transfer_detach(&g_transfer,job_slot,job_id,sock);
+     /* Serve PS5 Save Transfer UI & API */
+     ps5st_http_handle_preloaded(sock, req, (size_t)n);
      close(sock);
      return NULL;
  }
 
- static void handle_request_inner(int sock, char *iobuf, char *req, int n) {
+ /* ── Platform Bridge Implementation for Standalone PS5 Save Transfer ── */
+ int ps5st_plat_is_standalone(void) { return 1; }
+
+ int ps5st_plat_list_users(ps5st_plat_user_t *out, int max_users) {
+     if (!out || max_users <= 0) return 0;
+     DIR *home = opendir("/user/home");
+     if (!home) return 0;
+     int count = 0;
+     struct dirent *ue;
+     while ((ue = readdir(home)) != NULL && count < max_users) {
+         if (ue->d_name[0] == '.') continue;
+         ps5st_plat_user_t *u = &out[count];
+         memset(u, 0, sizeof(*u));
+         snprintf(u->id, sizeof(u->id), "%s", ue->d_name);
+         char upath[MAX_PATH_LEN];
+         snprintf(upath, sizeof(upath), "/user/home/%s/username.dat", ue->d_name);
+         int fd = open(upath, O_RDONLY);
+         if (fd >= 0) {
+             ssize_t nr = read(fd, u->name, 16);
+             if (nr > 0) u->name[nr] = '\0';
+             close(fd);
+         }
+         if (!u->name[0]) snprintf(u->name, sizeof(u->name), "User %s", ue->d_name);
+         uint64_t aid = 0;
+         if (get_account_id_for_user(ue->d_name, &aid) == 0 && aid != 0) {
+             snprintf(u->account_id, sizeof(u->account_id), "%016llx", (unsigned long long)aid);
+         }
+         count++;
+     }
+     closedir(home);
+     return count;
+ }
+
+ int ps5st_plat_list_saves(ps5st_plat_save_t *out, int max_saves) {
+     if (!out || max_saves <= 0) return 0;
+     pthread_mutex_lock(&g_mtx);
+     pid_t rpid = getpid();
+     kernel_set_ucred_uid(rpid, 0);
+     kernel_set_ucred_authid(rpid, 0x4800000000000010ULL);
+     scan_saves();
+     int count = g_save_count < max_saves ? g_save_count : max_saves;
+     for (int i = 0; i < count; i++) {
+         ps5st_plat_save_t *dst = &out[i];
+         memset(dst, 0, sizeof(*dst));
+         snprintf(dst->title_id, sizeof(dst->title_id), "%s", g_saves[i].title_id);
+         snprintf(dst->save_name, sizeof(dst->save_name), "%s", g_saves[i].save_name);
+         snprintf(dst->path, sizeof(dst->path), "%s", g_saves[i].path);
+         snprintf(dst->dir_name, sizeof(dst->dir_name), "%s", g_saves[i].dir_name);
+         const char *tname = lookup_title(g_saves[i].title_id);
+         if (tname) snprintf(dst->title_name, sizeof(dst->title_name), "%s", tname);
+         snprintf(dst->uid, sizeof(dst->uid), "%s", g_saves[i].user_id);
+         dst->is_ps4 = g_saves[i].is_ps4;
+         dst->is_backup = g_saves[i].is_backup;
+         dst->is_usb = g_saves[i].is_usb;
+     }
+     pthread_mutex_unlock(&g_mtx);
+     return count;
+ }
+
+ int ps5st_plat_ppr_derive(const uint8_t in32[32], uint8_t out40[40]) {
+     return ps5st_ppr_derive(in32, out40);
+ }
+
+ int ps5st_plat_decrypt_file(const char *src_container, const char *out_dir,
+                             int include_sce_sys, char *err, size_t err_sz) {
+     return ps5st_worker_decrypt_file(src_container, out_dir, include_sce_sys, err, err_sz);
+ }
+
+ int ps5st_plat_encrypt_dir(const char *files_dir, const char *savename,
+                            const char *account_id_hex, const char *out_container,
+                            char *err, size_t err_sz) {
+     return ps5st_worker_encrypt_dir(files_dir, savename, account_id_hex, out_container, err, err_sz);
+ }
+
+ int ps5st_plat_resign_file(const char *src_container, const char *account_id_hex,
+                            const char *out_container, char *err, size_t err_sz) {
+     return ps5st_worker_resign_file(src_container, account_id_hex, out_container, err, err_sz);
+ }
+
+ int ps5st_plat_install_save(const char *src_container, const char *uid_hex,
+                             char *out_title_id, size_t tid_sz,
+                             char *out_dir_name, size_t dir_sz,
+                             char *err, size_t err_sz) {
+     pthread_mutex_lock(&g_mtx);
+     pid_t rpid = getpid();
+     kernel_set_ucred_uid(rpid, 0);
+     kernel_set_ucred_authid(rpid, 0x4800000000000010ULL);
+
+     if (g_mounted) unmount_save();
+     mkdir("/data/save_files", 0777);
+     const char *tmp = "/data/save_files/_tmp_import";
+     if (copy_file(src_container, tmp) < 0) {
+         pthread_mutex_unlock(&g_mtx);
+         if (err && err_sz) snprintf(err, err_sz, "Failed staging save image for install");
+         return -1;
+     }
+
+     int ret = mount_by_path(tmp);
+     if (ret < 0) {
+         unlink(tmp);
+         pthread_mutex_unlock(&g_mtx);
+         if (err && err_sz) snprintf(err, err_sz, "Mount failed: %d", ret);
+         return -1;
+     }
+
+     char sfo_path[MAX_PATH_LEN];
+     snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo", g_mount_point);
+     if (ps5param_cached_for_mount(g_mount_point)) {
+         if (install_sfo_file(sfo_path, ps5param_cache_data(), ps5param_cache_size()) < 0) {
+             unmount_save(); unlink(tmp);
+             pthread_mutex_unlock(&g_mtx);
+             if (err && err_sz) snprintf(err, err_sz, "Cannot restore real PS5 metadata");
+             return -1;
+         }
+         cache_params_hmac_mem(ps5param_cache_data(), ps5param_cache_size());
+     }
+     sfo_info_t sfo;
+     int sfo_ret = parse_sfo(sfo_path, &sfo);
+     if (sfo_ret == -1 && mount_nested_save_image(tmp, g_mount_point) >= 0) {
+         if (ps5param_cached_for_mount(g_mount_point)) {
+             install_sfo_file(sfo_path, ps5param_cache_data(), ps5param_cache_size());
+             cache_params_hmac_mem(ps5param_cache_data(), ps5param_cache_size());
+         }
+         sfo_ret = parse_sfo(sfo_path, &sfo);
+     }
+     if (sfo_ret < 0 || !sfo.title_id[0] || !sfo.dir_name[0]) {
+         unmount_save(); unlink(tmp);
+         pthread_mutex_unlock(&g_mtx);
+         if (err && err_sz) snprintf(err, err_sz, "Imported save has missing or zeroed param.sfo");
+         return -1;
+     }
+
+     g_enc_ps4 = sfo_is_ps4(&sfo, 0);
+     char actual_uid[16] = {0};
+     uint32_t uid = 0;
+     if (uid_hex && *uid_hex) {
+         snprintf(actual_uid, sizeof(actual_uid), "%s", uid_hex);
+         uid = (uint32_t)strtoul(actual_uid, NULL, 16);
+     } else {
+         int local_uid = 0;
+         sceUserServiceGetForegroundUser(&local_uid);
+         uid = (uint32_t)local_uid;
+         snprintf(actual_uid, sizeof(actual_uid), "%x", uid);
+     }
+
+     uint64_t local_aid = 0;
+     patch_import_sfo_owner(sfo_path, sfo.account_id, actual_uid, uid, g_enc_ps4, &local_aid);
+
+     char icon_src[MAX_PATH_LEN], icon_tmp[MAX_PATH_LEN] = {0};
+     snprintf(icon_src, sizeof(icon_src), "%s/sce_sys/icon0.png", g_mount_point);
+     struct stat icon_st;
+     if (stat(icon_src, &icon_st) == 0) {
+         snprintf(icon_tmp, sizeof(icon_tmp), "/data/save_files/_tmp_icon.png");
+         copy_file(icon_src, icon_tmp);
+     }
+
+     garlic_save_usage_t import_usage;
+     if (capture_save_usage(&sfo, &import_usage) < 0) {
+         if (icon_tmp[0]) unlink(icon_tmp);
+         unmount_save(); unlink(tmp);
+         pthread_mutex_unlock(&g_mtx);
+         if (err && err_sz) snprintf(err, err_sz, "Cannot measure save allocation");
+         return -1;
+     }
+
+     int imp_sfo_fresh = g_image_fresh;
+     uint8_t imp_sfo[0x8000];
+     uint32_t imp_sfo_len = 0;
+     if (!g_enc_ps4) {
+         int sn = read_sfo_file(sfo_path, imp_sfo, sizeof(imp_sfo) - 20);
+         if (sn <= 0) {
+             if (icon_tmp[0]) unlink(icon_tmp);
+             unmount_save(); unlink(tmp);
+             pthread_mutex_unlock(&g_mtx);
+             if (err && err_sz) snprintf(err, err_sz, "Cannot read final PS5 param.sfo");
+             return -1;
+         }
+         imp_sfo_len = (uint32_t)sn;
+     }
+
+     if (unmount_save() < 0) {
+         if (icon_tmp[0]) unlink(icon_tmp);
+         unlink(tmp);
+         pthread_mutex_unlock(&g_mtx);
+         if (err && err_sz) snprintf(err, err_sz, "Native save finalization failed");
+         return -1;
+     }
+
+     if (!g_enc_ps4 && imp_sfo_len) {
+         if (finalize_ps5_sfo(tmp, imp_sfo, imp_sfo_len, imp_sfo_fresh) < 0) {
+             if (icon_tmp[0]) unlink(icon_tmp);
+             unlink(tmp);
+             pthread_mutex_unlock(&g_mtx);
+             if (err && err_sz) snprintf(err, err_sz, "PS5PARAM finalization failed");
+             return -1;
+         }
+     }
+
+     char sd_dir[MAX_PATH_LEN], sd_dst[MAX_PATH_LEN];
+     snprintf(sd_dir, sizeof(sd_dir), "/user/home/%s/savedata_prospero/%s", actual_uid, sfo.title_id);
+     snprintf(sd_dst, sizeof(sd_dst), "%s/sdimg_%s", sd_dir, sfo.dir_name);
+     recursive_mkdir(sd_dir);
+     if (copy_file(tmp, sd_dst) < 0) {
+         unlink(tmp);
+         if (icon_tmp[0]) unlink(icon_tmp);
+         pthread_mutex_unlock(&g_mtx);
+         if (err && err_sz) snprintf(err, err_sz, "Failed copying save to %s", sd_dst);
+         return -1;
+     }
+     unlink(tmp);
+     chmod(sd_dst, 0644);
+
+     if (icon_tmp[0]) {
+         char icon_dir[MAX_PATH_LEN], icon_dst[MAX_PATH_LEN];
+         snprintf(icon_dir, sizeof(icon_dir), "/user/home/%s/savedata_prospero_meta/user/%s",
+                  actual_uid, sfo.title_id);
+         snprintf(icon_dst, sizeof(icon_dst), "%s/%s_icon0.png", icon_dir, sfo.dir_name);
+         recursive_mkdir(icon_dir);
+         copy_file(icon_tmp, icon_dst);
+         unlink(icon_tmp);
+     }
+
+     char db_dir[MAX_PATH_LEN], db_path[MAX_PATH_LEN];
+     snprintf(db_dir, sizeof(db_dir), "/system_data/savedata_prospero/%s/db/user", actual_uid);
+     snprintf(db_path, sizeof(db_path), "%s/savedata.db", db_dir);
+     recursive_mkdir(db_dir);
+     sqlite3 *db = NULL;
+     if (sqlite3_open(db_path, &db) == SQLITE_OK) {
+         sqlite3_exec(db,
+             "CREATE TABLE IF NOT EXISTS savedata ("
+             "id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,"
+             "title_id NOT NULL, dir_name NOT NULL, main_title NOT NULL,"
+             "sub_title, detail, tmp_dir_name, is_broken, user_param,"
+             "blocks, free_blocks, size_kib, mtime NOT NULL,"
+             "fake_broken, account_id, user_id, faked_owner,"
+             "cloud_icon_url, cloud_revision, game_title_id NOT NULL, system_blocks)",
+             NULL, 0, NULL);
+         sqlite3_exec(db,
+             "CREATE INDEX IF NOT EXISTS savedata_index ON savedata"
+             "(title_id, dir_name, user_param, size_kib, mtime, game_title_id)",
+             NULL, 0, NULL);
+
+         char mtime[64];
+         time_t now = time(NULL);
+         struct tm *tm = gmtime(&now);
+         strftime(mtime, sizeof(mtime), "%Y-%m-%dT%H:%M:%S.00Z", tm);
+
+         int exists = 0;
+         sqlite3_stmt *cst = NULL;
+         if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM savedata WHERE title_id=? AND dir_name=?",
+                                -1, &cst, NULL) == SQLITE_OK) {
+             sqlite3_bind_text(cst, 1, sfo.title_id, -1, SQLITE_TRANSIENT);
+             sqlite3_bind_text(cst, 2, sfo.dir_name, -1, SQLITE_TRANSIENT);
+             if (sqlite3_step(cst) == SQLITE_ROW) exists = sqlite3_column_int(cst, 0);
+             sqlite3_finalize(cst);
+         }
+
+         sqlite3_stmt *ust = NULL;
+         if (exists) {
+             if (sqlite3_prepare_v2(db,
+                     "UPDATE savedata SET main_title=?, sub_title=?, detail=?, "
+                     "is_broken=0, user_param=?, blocks=?, free_blocks=?, size_kib=?, system_blocks=?, "
+                     "mtime=?, account_id=?, user_id=? WHERE title_id=? AND dir_name=?",
+                     -1, &ust, NULL) == SQLITE_OK) {
+                 sqlite3_bind_text(ust, 1, sfo.main_title, -1, SQLITE_TRANSIENT);
+                 sqlite3_bind_text(ust, 2, sfo.sub_title, -1, SQLITE_TRANSIENT);
+                 sqlite3_bind_text(ust, 3, sfo.detail, -1, SQLITE_TRANSIENT);
+                 sqlite3_bind_int64(ust, 4, (sqlite3_int64)sfo.list_param);
+                 sqlite3_bind_int64(ust, 5, (sqlite3_int64)import_usage.blocks);
+                 sqlite3_bind_int64(ust, 6, (sqlite3_int64)import_usage.free_blocks);
+                 sqlite3_bind_int64(ust, 7, (sqlite3_int64)import_usage.size_kib);
+                 sqlite3_bind_int64(ust, 8, (sqlite3_int64)import_usage.system_blocks);
+                 sqlite3_bind_text(ust, 9, mtime, -1, SQLITE_TRANSIENT);
+                 sqlite3_bind_int64(ust, 10, (sqlite3_int64)(int64_t)local_aid);
+                 sqlite3_bind_int64(ust, 11, (sqlite3_int64)uid);
+                 sqlite3_bind_text(ust, 12, sfo.title_id, -1, SQLITE_TRANSIENT);
+                 sqlite3_bind_text(ust, 13, sfo.dir_name, -1, SQLITE_TRANSIENT);
+                 sqlite3_step(ust);
+                 sqlite3_finalize(ust);
+             }
+         } else {
+             if (sqlite3_prepare_v2(db,
+                     "INSERT INTO savedata (title_id, dir_name, main_title, sub_title, detail,"
+                     "is_broken, user_param, blocks, free_blocks, size_kib, mtime,"
+                     "fake_broken, account_id, user_id, faked_owner, cloud_revision,"
+                     "game_title_id, system_blocks) VALUES (?,?,?,?,?,0,?,?,?,?,?,0,?,?,0,0,?,?)",
+                     -1, &ust, NULL) == SQLITE_OK) {
+                 sqlite3_bind_text(ust, 1, sfo.title_id, -1, SQLITE_TRANSIENT);
+                 sqlite3_bind_text(ust, 2, sfo.dir_name, -1, SQLITE_TRANSIENT);
+                 sqlite3_bind_text(ust, 3, sfo.main_title, -1, SQLITE_TRANSIENT);
+                 sqlite3_bind_text(ust, 4, sfo.sub_title, -1, SQLITE_TRANSIENT);
+                 sqlite3_bind_text(ust, 5, sfo.detail, -1, SQLITE_TRANSIENT);
+                 sqlite3_bind_int64(ust, 6, (sqlite3_int64)sfo.list_param);
+                 sqlite3_bind_int64(ust, 7, (sqlite3_int64)import_usage.blocks);
+                 sqlite3_bind_int64(ust, 8, (sqlite3_int64)import_usage.free_blocks);
+                 sqlite3_bind_int64(ust, 9, (sqlite3_int64)import_usage.size_kib);
+                 sqlite3_bind_text(ust, 10, mtime, -1, SQLITE_TRANSIENT);
+                 sqlite3_bind_int64(ust, 11, (sqlite3_int64)(int64_t)local_aid);
+                 sqlite3_bind_int64(ust, 12, (sqlite3_int64)uid);
+                 sqlite3_bind_text(ust, 13, sfo.game_title_id, -1, SQLITE_TRANSIENT);
+                 sqlite3_bind_int64(ust, 14, (sqlite3_int64)import_usage.system_blocks);
+                 sqlite3_step(ust);
+                 sqlite3_finalize(ust);
+             }
+         }
+         sqlite3_close(db);
+     }
+
+     if (out_title_id && tid_sz) snprintf(out_title_id, tid_sz, "%s", sfo.title_id);
+     if (out_dir_name && dir_sz) snprintf(out_dir_name, dir_sz, "%s", sfo.dir_name);
+     pthread_mutex_unlock(&g_mtx);
+     return 0;
+ }
+
+ int ps5st_plat_delete_user_saves(const char *uid_hex, const char *title_id,
+                                  const char **keep_names, int keep_count,
+                                  char *err, size_t err_sz) {
+     (void)err; (void)err_sz;
+     pthread_mutex_lock(&g_mtx);
+     pid_t rpid = getpid();
+     kernel_set_ucred_uid(rpid, 0);
+     kernel_set_ucred_authid(rpid, 0x4800000000000010ULL);
+     if (g_mounted) unmount_save();
+     scan_saves();
+     int deleted = 0;
+     for (int i = 0; i < g_save_count; i++) {
+         save_entry_t *s = &g_saves[i];
+         if (s->is_ps4 || s->is_backup || s->is_usb) continue;
+         if (strcasecmp(s->user_id, uid_hex) != 0) continue;
+         if (strcasecmp(s->title_id, title_id) != 0) continue;
+         int keep = 0;
+         for (int k = 0; k < keep_count; k++) {
+             if (strcmp(s->save_name, keep_names[k]) == 0 ||
+                 (strncmp(s->save_name, "sdimg_", 6) == 0 && strcmp(s->save_name + 6, keep_names[k]) == 0)) {
+                 keep = 1;
+                 break;
+             }
+         }
+         if (keep) continue;
+         unlink(s->path);
+         if (strncmp(s->save_name, "sdimg_", 6) == 0) {
+             const char *dir_name = s->save_name + 6;
+             char db_path[MAX_PATH_LEN];
+             snprintf(db_path, sizeof(db_path), "/system_data/savedata_prospero/%s/db/user/savedata.db", s->user_id);
+             sqlite3 *db = NULL;
+             if (sqlite3_open(db_path, &db) == SQLITE_OK) {
+                 sqlite3_stmt *dst = NULL;
+                 if (sqlite3_prepare_v2(db, "DELETE FROM savedata WHERE title_id=? AND dir_name=?", -1, &dst, NULL) == SQLITE_OK) {
+                     sqlite3_bind_text(dst, 1, s->title_id, -1, SQLITE_TRANSIENT);
+                     sqlite3_bind_text(dst, 2, dir_name, -1, SQLITE_TRANSIENT);
+                     sqlite3_step(dst);
+                     sqlite3_finalize(dst);
+                 }
+                 sqlite3_close(db);
+             }
+         }
+         char tdir[MAX_PATH_LEN];
+         snprintf(tdir, sizeof(tdir), "%s", s->path);
+         char *sl = strrchr(tdir, '/');
+         if (sl) { *sl = '\0'; rmdir(tdir); }
+         deleted++;
+     }
+     pthread_mutex_unlock(&g_mtx);
+     return deleted;
+ }
+
+ void ps5st_plat_notify(const char *fmt, ...) {
+     notify_request_t req;
+     memset(&req, 0, sizeof(req));
+     va_list ap;
+     va_start(ap, fmt);
+     vsnprintf(req.message, sizeof(req.message), fmt, ap);
+     va_end(ap);
+     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+ }
+
+ void ps5st_plat_log(const char *fmt, ...) {
+     char msg[1024];
+     va_list ap;
+     va_start(ap, fmt);
+     vsnprintf(msg, sizeof(msg), fmt, ap);
+     va_end(ap);
+     logprintf("%s", msg);
+ }
+
+ size_t ps5st_plat_get_log(char *buf, size_t cap) {
+     if (!buf || cap == 0) return 0;
+     pthread_mutex_lock(&g_log_mtx);
+     size_t n = (size_t)g_logpos < cap - 1 ? (size_t)g_logpos : cap - 1;
+     if (n > 0) memcpy(buf, g_logbuf, n);
+     buf[n] = '\0';
+     pthread_mutex_unlock(&g_log_mtx);
+     return n;
+ }
+
+#if 0
+ static void handle_request_inner_unused(int sock, char *iobuf, char *req, int n) {
 
      char method[8] = {0}, url[2048] = {0};
      sscanf(req, "%7s %2047s", method, url);
@@ -10026,6 +10185,7 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      /* 404 */
      http_send(sock, "404 Not Found", "application/json", "{\"error\":\"Not found\"}", 20);
  }
+#endif /* 0 - legacy Garlic SaveMgr routes replaced by PS5 Save Transfer */
 
 
  /* CMP bridge to Garlic's existing background-job state. */
@@ -10143,16 +10303,20 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          printf("\n");
      }
 
-     printf("=== PS5 Save Transfer All-in-One (SaveMgr + Oracle + Crypto) ===\n");
+     printf("=== PS5 Save Transfer Standalone (Web UI :8082 + Oracle + Crypto) ===\n");
      if (net_init_once() == 0)
-         printf("[GarlicMgr] sceNetInit OK (outbound FTP enabled)\n");
+         printf("[GarlicMgr] sceNetInit OK\n");
      else
-         printf("[GarlicMgr] sceNetInit failed; cloud FTP uploads may not work\n");
+         printf("[GarlicMgr] sceNetInit failed\n");
+
+     char init_err[256] = {0};
+     if (ps5st_app_init("/data/ps5-save-transfer", init_err, sizeof(init_err)) < 0)
+         printf("[PS5SaveTransfer] init warning: %s\n", init_err);
+
      if (ps5st_worker_start(&g_mtx) == 0)
-         notify("PS5 Save Transfer: ports 8082 / 9022 / 9023");
+         notify("PS5 Save Transfer ready on port %d", PORT);
      else
-         notify("Garlic SaveMgr: port %d (worker port busy)", PORT);
-     start_auto_watcher();
+         notify("PS5 Save Transfer on port %d (worker port busy)", PORT);
 
      printf("Listening on port %d\n", PORT);
 

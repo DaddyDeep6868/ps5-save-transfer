@@ -197,8 +197,13 @@
 
           <fieldset>
             <legend>Modded PS5 (Jailbroken)</legend>
-            <label for="cfgModdedIp">IP Address</label>
-            <input id="cfgModdedIp" type="text" placeholder="192.168.1.50">
+            <div id="standaloneBanner" class="muted hidden" style="margin-bottom:10px;font-size:13px;">
+              Running directly on this Modded PS5 (Standalone All-in-One ELF — no Mac/PC required).
+            </div>
+            <div id="moddedIpWrap">
+              <label for="cfgModdedIp">IP Address</label>
+              <input id="cfgModdedIp" type="text" placeholder="192.168.1.50">
+            </div>
 
             <div class="row-between" style="margin-top:10px;">
               <label for="cfgModdedUid" style="margin:0;">Select Profile (fills User + Account ID)</label>
@@ -213,7 +218,7 @@
             <div class="payload-box" id="payloadBox">
               <strong>All-in-One Modded PS5 Payload</strong>
               <p class="muted" style="margin:4px 0 8px;font-size:12px;">
-                Load <code>ps5-save-transfer.elf</code> once via Payload Manager — runs SaveMgr (:8082), Key Oracle (:9022), and Save Crypto (:9023) in a single ELF.
+                Load <code>ps5-save-transfer.elf</code> once via Payload Manager — runs PS5 Save Transfer on port 8082 standalone (plus worker ports 9022/9023).
               </p>
               <a class="btn small secondary hidden" id="btnDownloadElf" href="/api/payload/ps5-save-transfer.elf" download="ps5-save-transfer.elf">
                 Download ps5-save-transfer.elf
@@ -221,7 +226,7 @@
               <span id="payloadMissingMsg" class="muted hidden" style="font-size:12px;">ELF not built yet.</span>
             </div>
 
-            <details class="other-game" style="margin-top:10px;">
+            <details class="other-game" id="moddedPortsDetails" style="margin-top:10px;">
               <summary>Advanced Ports</summary>
               <div class="grid-2">
                 <div>
