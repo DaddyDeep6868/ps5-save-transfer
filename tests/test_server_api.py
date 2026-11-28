@@ -197,3 +197,10 @@ def test_games_overview_account_detect_and_startup_recovery(tmp_path: Path) -> N
     elf_res = client.get("/api/payload/ps5-save-transfer.elf")
     assert elf_res.status_code == 200
     assert elf_res.content.startswith(b"\x7fELF")
+
+    feed_res = client.get("/payloads.json")
+    assert feed_res.status_code == 200
+    feed = feed_res.json()
+    assert feed["payloads"][0]["id"] == "ps5-save-transfer"
+    assert len(feed["payloads"][0]["checksum"]) == 64
+    assert feed["payloads"][0]["url"].endswith("/api/payload/ps5-save-transfer.elf")

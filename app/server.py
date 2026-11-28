@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -355,6 +357,34 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             media_type="application/octet-stream",
             filename="ps5-save-transfer.elf",
         )
+
+    @app.get("/payloads.json")
+    def payload_manager_feed(request: Request) -> dict:
+        elf = Path(app.state.unified_elf_path)
+        if not elf.is_file():
+            return {"name": "PS5 Save Transfer (Local)", "payloads": []}
+        with elf.open("rb") as fh:
+            checksum = hashlib.file_digest(fh, "sha256").hexdigest()
+        mtime = datetime.fromtimestamp(elf.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d")
+        base = str(request.base_url).rstrip("/")
+        return {
+            "name": "PS5 Save Transfer (Local)",
+            "payloads": [
+                {
+                    "id": "ps5-save-transfer",
+                    "name": "PS5 Save Transfer (All-in-One)",
+                    "filename": "ps5-save-transfer.elf",
+                    "url": f"{base}/api/payload/ps5-save-transfer.elf",
+                    "source": "https://github.com/Latif17/ps5-save-transfer",
+                    "description": "All-in-one PS5 save transfer daemon: SaveMgr HTTP (:8082), PPR Key Oracle (:9022), and Save Crypto Worker (:9023).",
+                    "version": "v2.0.0",
+                    "last_update": mtime,
+                    "category": "Utilities & Tools",
+                    "checksum": checksum,
+                    "author": "Latif17",
+                }
+            ],
+        }
 
     @app.get("/api/titles/search")
     def search_titles(q: str = Query(default=""), limit: int = Query(default=25, ge=1, le=100)) -> dict:

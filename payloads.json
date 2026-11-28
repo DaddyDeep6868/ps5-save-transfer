@@ -1,0 +1,18 @@
+{
+  "name": "PS5 Save Transfer",
+  "payloads": [
+    {
+      "id": "ps5-save-transfer",
+      "name": "PS5 Save Transfer (All-in-One)",
+      "filename": "ps5-save-transfer.elf",
+      "url": "https://raw.githubusercontent.com/Latif17/ps5-save-transfer/main/ps5_payload/dist/ps5-save-transfer.elf",
+      "source": "https://github.com/Latif17/ps5-save-transfer",
+      "description": "All-in-one PS5 save transfer daemon: SaveMgr HTTP (:8082), PPR Key Oracle (:9022), and Save Crypto Worker (:9023).",
+      "version": "v2.0.0",
+      "last_update": "2026-11-28",
+      "category": "Utilities & Tools",
+      "checksum": "f4ee3fd4b2c7c1aa5aebe18b618e1622b3dc7ec8baf957daa0c133f17aff8480",
+      "author": "Latif17"
+    }
+  ]
+}

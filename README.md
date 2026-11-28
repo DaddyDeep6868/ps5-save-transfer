@@ -14,6 +14,9 @@ A local, couch-friendly web app for moving PS5 game saves back and forth between
 ## Prerequisites
 1. **Modded PS5** on your LAN:
    - Load the single all-in-one payload **[ps5-save-transfer.elf](ps5_payload/dist/ps5-save-transfer.elf)** once (also downloadable from **Settings** inside the web app). It serves SaveMgr HTTP (`:8082`), PPR Key Oracle (`:9022`), and Save Crypto Worker (`:9023`) from one ELF with shared mount locking — no `elfldr` or separate SaveMgr/Worker payloads needed.
+   - **Install via PS5 Payload Manager:** In Payload Manager → **Settings**, enable **Multiple Payload Sources**, then go to **Manage Sources → + Add Source** and add either:
+     - GitHub: `https://raw.githubusercontent.com/Latif17/ps5-save-transfer/main/payloads.json`
+     - Or local LAN (while `./start.sh` is running): `http://<mac-ip>:8787/payloads.json`
    - *(Legacy mode still works if you run `garlic-savemgr` + `elfldr` separately — the app auto-deploys `garlic-local-worker.elf` if `:9022/:9023` are closed.)*
 2. **Stock PS5** on the same LAN.
 3. **macOS** with Python 3.10+ (`.venv` already configured if set up with `/opt/homebrew/bin/python3`).
