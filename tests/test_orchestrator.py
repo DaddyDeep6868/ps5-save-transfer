@@ -131,18 +131,29 @@ class _FakeStockClient(StockClient):
     def check_upload_ports_available(self, cmd_port=1004, data_port=1005, disc_port=1006):
         return True, "OK"
 
-    def run_stock_browse_or_download(self, stock_ip, oracle_host, oracle_port, stock_profile_dir, account_id_hex, target_title_id=None, target_user_id_hex="", hardware_id=0, on_event=None, cancel_event=None):
+    def run_stock_browse_or_download(self, stock_ip, oracle_host, oracle_port, stock_profile_dir, account_id_hex, target_title_id=None, target_user_id_hex="", hardware_id=0, host_id="", system_version="", selection_provider=None, on_event=None, cancel_event=None):
         self.browse_calls += 1
-        if target_title_id and target_title_id in self.stock_saves:
-            out_dir = Path(stock_profile_dir) / "Saves" / "18c60ea2" / target_title_id
+        entries = [
+            {"id": 100, "kind": "save", "title": tid, "owner": "18c60ea2", "size": 123}
+            for tid in self.stock_saves
+        ]
+        users = [{"id": "18c60ea2", "name": "StockMain"}]
+        selected_tid = target_title_id
+        if selection_provider is not None:
+            chosen = selection_provider(entries, users)
+            if chosen:
+                idx = chosen[0] - 100
+                selected_tid = list(self.stock_saves.keys())[idx]
+        if selected_tid and selected_tid in self.stock_saves:
+            out_dir = Path(stock_profile_dir) / "Saves" / "18c60ea2" / selected_tid
             out_dir.mkdir(parents=True, exist_ok=True)
             files = []
-            for name, content in self.stock_saves[target_title_id].items():
+            for name, content in self.stock_saves[selected_tid].items():
                 p = out_dir / name
                 p.write_bytes(content)
                 files.append(p)
-            return StockDownloadResult(found=True, user_id_hex="18c60ea2", firmware="14.22", files=files, rebooting=True)
-        return StockDownloadResult(found=False, user_id_hex="18c60ea2", firmware="14.22", files=[], rebooting=True)
+            return StockDownloadResult(found=True, user_id_hex="18c60ea2", firmware="14230000", files=files, rebooting=True)
+        return StockDownloadResult(found=False, user_id_hex="18c60ea2", firmware="14230000", files=[], rebooting=True)
 
     def run_stock_upload_server(self, staging_dir, metadata_db, manifest_json, oracle_host, oracle_port, display_name="PS5SaveTransfer", system_version="", on_event=None, cancel_event=None, timeout=1800.0):
         assets_files = sorted((Path(staging_dir) / "assets" / str(0x10000)).iterdir())
@@ -366,4 +377,41 @@ def test_stock_to_modded_waits_for_stock_power_on_and_supports_cancel(tmp_path: 
     assert h_cancel[-1]["type"] == "error"
     assert "Canceled" in h_cancel[-1]["message"]
     assert bak_mgr.load_manifest(h_cancel[-1]["bundle_id"]).status == "failed"
+
+
+def test_single_pass_stock_browse_and_transfer_plus_unsynced_modded_to_stock(tmp_path: Path) -> None:
+    orch, bak_mgr, _, savemgr, stock = _setup_env(
+        tmp_path,
+        stock_saves={"PPSA01547": {"sdimg_MAIN": b"ENC|PPSA01547|5198e6c7ffcf1132|FROM_STOCK"}},
+        modded_saves={("aaaaaaaa", "PPSA38500"): {"sdimg_MAIN": b"ENC|PPSA38500|2ce94b4d2e264c29|FROM_MOD"}},
+    )
+    # Remove Stock metadata.db and user_id_hex to prove neither workflow requires pre-sync!
+    (orch.stock_profile_dir / "Transfer-Metadata" / "metadata.db").unlink()
+    cfg = orch.config_store.load()
+    cfg.stock.user_id_hex = ""
+    orch.config_store.save(cfg)
+
+    # 1) Single-pass interactive Stock -> Modded
+    j_live = orch.start_stock_browse_and_transfer()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if any(e.get("type") == "stock_select" for e in orch.get_job_history(j_live)):
+            break
+        time.sleep(0.01)
+    assert orch.submit_stock_selection(j_live, "PPSA01547", "PPSA38500", 100) is True
+    h_live = _wait_job(orch, j_live)
+    assert h_live[-1]["type"] == "done"
+    assert savemgr.saves[("aaaaaaaa", "PPSA38500")]["sdimg_MAIN"] == b"ENC|PPSA38500|2ce94b4d2e264c29|FROM_STOCK"
+
+    # Restore dummy metadata.db for stage_external_upload after browse
+    shutil.copyfile(VENDOR_GARLIC_ROOT / "poc" / "templates" / "single-save.db", orch.stock_profile_dir / "Transfer-Metadata" / "metadata.db")
+
+    # 2) Modded -> Stock works when skip_stock_backup=False even if stock.user_id_hex was empty
+    cfg2 = orch.config_store.load()
+    cfg2.stock.user_id_hex = ""
+    orch.config_store.save(cfg2)
+    j_m2s = orch.start_modded_to_stock("PPSA38500", "PPSA01547", skip_stock_backup=False)
+    h_m2s = _wait_job(orch, j_m2s)
+    assert h_m2s[-1]["type"] == "done"
+    assert bak_mgr.load_manifest(h_m2s[-1]["bundle_id"]).target_existed is True
 

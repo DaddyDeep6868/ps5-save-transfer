@@ -142,6 +142,15 @@ class BackupManager:
         self._write_manifest(manifest)
         return manifest
 
+    def cleanup_interrupted_bundles(self) -> list[str]:
+        """Mark any leftover in_progress bundles from an interrupted run as failed."""
+        recovered: list[str] = []
+        for m in self.list_manifests():
+            if m.status == "in_progress":
+                self.mark_failed(m.id, "Interrupted before completion — safe to delete")
+                recovered.append(m.id)
+        return recovered
+
     def confirm_bundle(self, bundle_id: str, keep_last_confirmed: int) -> dict:
         if keep_last_confirmed < 0 or keep_last_confirmed > 10:
             raise ValueError("keep_last_confirmed must be between 0 and 10")

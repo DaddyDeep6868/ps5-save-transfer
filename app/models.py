@@ -23,6 +23,21 @@ def normalize_account_hex(value: str) -> str:
     raise ValueError("Account ID must be 16 hexadecimal characters or a decimal PSN Account ID")
 
 
+def normalize_optional_account_hex(value: str) -> str:
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if HEX16_RE.fullmatch(cleaned):
+        return cleaned
+    if cleaned.isdigit() and len(cleaned) != 16:
+        num = int(cleaned, 10)
+        if 0 <= num < (1 << 64):
+            return f"{num:016x}"
+    raise ValueError("Account ID must be empty, 16 hexadecimal characters, or a decimal PSN Account ID")
+
+
 def normalize_ppsa(value: str) -> str:
     cleaned = value.strip().upper()
     if not PPSA_RE.fullmatch(cleaned):
@@ -51,7 +66,7 @@ class StockConfig(BaseModel):
     @field_validator("account_id_hex")
     @classmethod
     def _val_account_id(cls, v: str) -> str:
-        return normalize_account_hex(v)
+        return normalize_optional_account_hex(v)
 
     @field_validator("user_id_hex")
     @classmethod
@@ -71,7 +86,7 @@ class ModdedConfig(BaseModel):
     @field_validator("account_id_hex")
     @classmethod
     def _val_account_id(cls, v: str) -> str:
-        return normalize_account_hex(v)
+        return normalize_optional_account_hex(v)
 
     @field_validator("user_id_hex")
     @classmethod
@@ -163,3 +178,24 @@ class GamePairCreate(BaseModel):
     @classmethod
     def _val_tid(cls, v: str) -> str:
         return normalize_ppsa(v)
+
+
+class AccountDetectPathRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=1024)
+
+
+class SelectStockEntryRequest(BaseModel):
+    stock_title_id: str
+    modded_title_id: str
+    entry_id: int = Field(ge=0)
+
+    @field_validator("stock_title_id", "modded_title_id")
+    @classmethod
+    def _val_tid(cls, v: str) -> str:
+        return normalize_ppsa(v)
+
+
+class PairStockRequest(BaseModel):
+    stock_ip: str = ""
+    host_id: str = ""
+    system_version: str = ""

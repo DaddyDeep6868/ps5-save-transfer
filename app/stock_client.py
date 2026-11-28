@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -18,7 +19,10 @@ VENDOR_GARLIC_ROOT = Path(__file__).resolve().parent.parent / "vendor" / "garlic
 if str(VENDOR_GARLIC_ROOT) not in sys.path:
     sys.path.insert(0, str(VENDOR_GARLIC_ROOT))
 
+from app.reregion import parse_sfo
 from poc import dt_discovery, dt_layout, dt_metadata
+
+HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 
 
 class StockClientError(RuntimeError):
@@ -168,6 +172,83 @@ class StockClient:
             )
         return {"synced": True, "users": users, "saves": saves}
 
+    def pairing_prefix_path(self, stock_profile_dir: Path) -> Path:
+        return dt_layout.metadata_directory(Path(stock_profile_dir)) / "pairing.prefix"
+
+    def has_pairing_prefix(self, stock_profile_dir: Path) -> bool:
+        p = self.pairing_prefix_path(stock_profile_dir)
+        return p.is_file() and p.stat().st_size == 32
+
+    def detect_account_id_from_sfo_bytes(self, data: bytes, source: str = "param.sfo") -> dict | None:
+        parsed = parse_sfo(data)
+        aid = parsed.account_id_canonical.lower()
+        if not aid or aid == "0000000000000000":
+            return None
+        return {
+            "account_id_hex": aid,
+            "decimal": str(int(aid, 16)),
+            "title_id": parsed.title_id,
+            "source": source,
+        }
+
+    def detect_account_ids_from_path(self, path: Path) -> list[dict]:
+        """Scan a param.sfo file or PS4 USB backup / saves directory for PSN Account IDs."""
+        target = Path(path).expanduser()
+        if not target.exists():
+            raise FileNotFoundError(f"Path not found: {target}")
+
+        found: dict[str, dict] = {}
+
+        def _add(aid_hex: str, source: str, title_id: str = "") -> None:
+            norm = aid_hex.lower()
+            if norm == "0000000000000000":
+                return
+            if norm not in found:
+                found[norm] = {
+                    "account_id_hex": norm,
+                    "decimal": str(int(norm, 16)),
+                    "title_id": title_id,
+                    "source": source,
+                }
+
+        if target.is_file():
+            item = self.detect_account_id_from_sfo_bytes(target.read_bytes(), source=str(target))
+            if item:
+                found[item["account_id_hex"]] = item
+            return list(found.values())
+
+        # Scan standard PS4 USB locations and up to depth 3 for 16-hex account dirs or param.sfo files
+        candidates = [target, target / "PS4" / "SAVEDATA", target / "SAVEDATA"]
+        for cand in candidates:
+            if not cand.is_dir():
+                continue
+            if HEX16_RE.fullmatch(cand.name):
+                _add(cand.name, str(cand))
+            for child in sorted(cand.iterdir()):
+                if child.is_dir() and HEX16_RE.fullmatch(child.name):
+                    _add(child.name, str(child))
+
+        base_parts = len(target.resolve().parts)
+        for root, dirs, files in os.walk(target):
+            root_p = Path(root)
+            depth = len(root_p.resolve().parts) - base_parts
+            if depth >= 3:
+                dirs[:] = []
+            for dname in dirs:
+                if HEX16_RE.fullmatch(dname):
+                    _add(dname, str(root_p / dname))
+            for fname in files:
+                if fname.lower() == "param.sfo":
+                    sfo_p = root_p / fname
+                    try:
+                        item = self.detect_account_id_from_sfo_bytes(sfo_p.read_bytes(), source=str(sfo_p))
+                        if item:
+                            _add(item["account_id_hex"], item["source"], item.get("title_id", ""))
+                    except Exception:
+                        continue
+
+        return list(found.values())
+
     def resolve_user_for_account(
         self,
         stock_profile_dir: Path,
@@ -175,12 +256,93 @@ class StockClient:
     ) -> str | None:
         target_hex = account_id_hex.strip().lower()
         inv = self.read_stock_profile_inventory(stock_profile_dir)
-        for u in inv["users"]:
-            if u["account_id_hex"].lower() == target_hex:
-                return u["id"]
+        if target_hex:
+            for u in inv["users"]:
+                if u["account_id_hex"].lower() == target_hex:
+                    return u["id"]
+        owners = [u for u in inv["users"] if u.get("target_owner")]
+        if len(owners) == 1:
+            return owners[0]["id"]
         if len(inv["users"]) == 1:
             return inv["users"][0]["id"]
         return None
+
+    def run_stock_pairing(
+        self,
+        stock_ip: str,
+        host_id: str,
+        system_version: str,
+        oracle_host: str,
+        oracle_port: int,
+        stock_profile_dir: Path,
+        on_event: Callable[[dict], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        duration: int = 180,
+    ) -> Path:
+        stock_profile_dir = Path(stock_profile_dir)
+        prefix_path = self.pairing_prefix_path(stock_profile_dir)
+        prefix_path.parent.mkdir(parents=True, exist_ok=True)
+        clean_ver = system_version.strip().upper()
+        if clean_ver.startswith("0X"):
+            clean_ver = clean_ver[2:]
+        options = {
+            "ps5Ip": stock_ip.strip(),
+            "hostId": host_id.strip().lower(),
+            "systemVersion": clean_ver,
+            "oracleHost": oracle_host.strip(),
+            "oraclePort": int(oracle_port),
+            "prefixPath": str(prefix_path.resolve()),
+            "duration": int(duration),
+        }
+        proc = subprocess.Popen(
+            [self.python_bin, "-u", "-m", "poc.dt_pair", "-"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=self._sub_env(),
+        )
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        proc.stdin.write(json.dumps(options) + "\n")
+        proc.stdin.flush()
+
+        paired = False
+        last_error: str | None = None
+        try:
+            for raw_line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    proc.terminate()
+                    raise StockClientError("Stock PS5 pairing canceled")
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    evt = json.loads(line)
+                except json.JSONDecodeError:
+                    if on_event:
+                        on_event({"type": "log", "message": line})
+                    continue
+                etype = evt.get("type")
+                if etype == "status" and on_event:
+                    on_event({"type": "log", "message": str(evt.get("message", ""))})
+                elif etype == "paired":
+                    paired = True
+                elif etype == "error":
+                    last_error = str(evt.get("message", "Pairing failed"))
+            rc = proc.wait(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+        if last_error or rc != 0 or not paired:
+            raise StockClientError(last_error or f"Stock PS5 pairing failed (code={rc})")
+        return prefix_path
 
     def _run_dt_backend_once(
         self,
@@ -193,11 +355,15 @@ class StockClient:
         target_title_id: str | None = None,
         target_user_id_hex: str = "",
         hardware_id: int = 0,
+        host_id: str = "",
+        system_version: str = "",
+        approval_prefix_path: Path | None = None,
+        selection_provider: Callable[[list[dict], list[dict]], list[int] | None] | None = None,
         on_event: Callable[[dict], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bool, str, list[int], bool]:
-        metadata_only = target_title_id is None
-        options = {
+        metadata_only = target_title_id is None and selection_provider is None
+        options: dict = {
             "oracleHost": oracle_host,
             "oraclePort": int(oracle_port),
             "clientHost": stock_ip,
@@ -208,6 +374,13 @@ class StockClient:
             "metadataOnly": metadata_only,
             "waitForSelection": not metadata_only,
         }
+        if approval_prefix_path and host_id and system_version:
+            clean_ver = system_version.strip().upper()
+            if clean_ver.startswith("0X"):
+                clean_ver = clean_ver[2:]
+            options["approvalPrefixPath"] = str(Path(approval_prefix_path).resolve())
+            options["hostId"] = host_id.strip().lower()
+            options["systemVersion"] = clean_ver
 
         proc = subprocess.Popen(
             [self.python_bin, "-u", "-m", "poc.dt_backend", "download", "-"],
@@ -226,6 +399,8 @@ class StockClient:
 
         firmware = ""
         selected_ids: list[int] = []
+        captured_entries: list[dict] = []
+        captured_users: list[dict] = []
         found = False
         downloaded_done = False
         finish_sent = False
@@ -268,6 +443,8 @@ class StockClient:
                         }
                     )
                 elif etype == "entries":
+                    captured_entries = list(evt.get("entries", []))
+                    captured_users = list(evt.get("users", []))
                     if target_title_id:
                         want = target_title_id.strip().upper()
                         owner_uid = (
@@ -276,7 +453,7 @@ class StockClient:
                         )
                         matching = [
                             int(e["id"])
-                            for e in evt.get("entries", [])
+                            for e in captured_entries
                             if e.get("kind") == "save"
                             and str(e.get("title", "")).upper() == want
                             and (not owner_uid or str(e.get("owner", "")).lower() == owner_uid)
@@ -292,7 +469,19 @@ class StockClient:
                             )
                 elif etype == "ready":
                     if not finish_sent:
-                        if selected_ids and not downloaded_done:
+                        if selection_provider is not None and not downloaded_done:
+                            chosen = selection_provider(captured_entries, captured_users)
+                            if chosen:
+                                selected_ids = [int(x) for x in chosen]
+                                found = True
+                                proc.stdin.write(json.dumps({"entryIds": selected_ids}) + "\n")
+                                proc.stdin.flush()
+                            else:
+                                proc.stdin.write(json.dumps({"action": "finish"}) + "\n")
+                                proc.stdin.flush()
+                                finish_sent = True
+                                rebooting = True
+                        elif selected_ids and not downloaded_done:
                             proc.stdin.write(json.dumps({"entryIds": selected_ids}) + "\n")
                             proc.stdin.flush()
                         else:
@@ -338,15 +527,30 @@ class StockClient:
         target_title_id: str | None = None,
         target_user_id_hex: str = "",
         hardware_id: int = 0,
+        host_id: str = "",
+        system_version: str = "",
+        selection_provider: Callable[[list[dict], list[dict]], list[int] | None] | None = None,
         on_event: Callable[[dict], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> StockDownloadResult:
         stock_profile_dir = Path(stock_profile_dir)
         stock_profile_dir.mkdir(parents=True, exist_ok=True)
         canonical_hex = account_id_hex.strip().lower()
-        reversed_hex = bytes.fromhex(canonical_hex)[::-1].hex()
-        primary_decimal = str(int(canonical_hex, 16))
-        reversed_decimal = str(int(reversed_hex, 16))
+        prefix_path = self.pairing_prefix_path(stock_profile_dir)
+        use_prefix = (
+            not canonical_hex
+            and prefix_path.is_file()
+            and bool(host_id.strip())
+            and bool(system_version.strip())
+        )
+        if canonical_hex:
+            reversed_hex = bytes.fromhex(canonical_hex)[::-1].hex()
+            primary_decimal = str(int(canonical_hex, 16))
+            reversed_decimal = str(int(reversed_hex, 16))
+        else:
+            reversed_hex = ""
+            primary_decimal = ""
+            reversed_decimal = ""
 
         used_hex = canonical_hex
         try:
@@ -360,11 +564,15 @@ class StockClient:
                 target_title_id=target_title_id,
                 target_user_id_hex=target_user_id_hex,
                 hardware_id=hardware_id,
+                host_id=host_id,
+                system_version=system_version,
+                approval_prefix_path=prefix_path if use_prefix else None,
+                selection_provider=selection_provider,
                 on_event=on_event,
                 cancel_event=cancel_event,
             )
         except StockClientError as exc:
-            if "0x11" not in str(exc) or reversed_hex == canonical_hex:
+            if not canonical_hex or "0x11" not in str(exc) or reversed_hex == canonical_hex:
                 raise
             if on_event:
                 on_event(
@@ -387,6 +595,9 @@ class StockClient:
                     target_title_id=target_title_id,
                     target_user_id_hex=target_user_id_hex,
                     hardware_id=hardware_id,
+                    host_id=host_id,
+                    system_version=system_version,
+                    selection_provider=selection_provider,
                     on_event=on_event,
                     cancel_event=cancel_event,
                 )
@@ -396,12 +607,15 @@ class StockClient:
                     raise StockClientError(
                         f"Stock PS5 rejected Data Transfer with 0x11 for both {canonical_hex} ({primary_decimal}) "
                         f"and byte-reversed {reversed_hex} ({reversed_decimal}). "
-                        "Verify the Stock PS5 PSN Account ID (e.g. from a PS4 USB backup's PS4/SAVEDATA/<16-hex> folder "
-                        "or a PSN ID lookup) and ensure that PSN user is signed in on the Stock PS5."
+                        "Use Settings → Pair Stock PS5 / PS4 USB detector, or verify that PSN user is signed in on Stock PS5."
                     ) from exc2
                 raise
 
-        resolved_uid = self.resolve_user_for_account(stock_profile_dir, used_hex) or ""
+        resolved_uid = (
+            target_user_id_hex.strip().lower()
+            or self.resolve_user_for_account(stock_profile_dir, used_hex)
+            or ""
+        )
         inv = self.read_stock_profile_inventory(stock_profile_dir)
         resolved_aid = used_hex
         for u in inv.get("users", []):
@@ -539,14 +753,14 @@ class StockClient:
                 if reboot_requested and "response complete cmd=0x93" in lower:
                     reboot_authenticated = True
                 if "response complete cmd=0x94" in lower:
-                    if saw_b3 and gfp5_files_sent > 0 and not reboot_requested:
+                    if saw_b3 and gfp5_files_sent > 0:
                         completed = True
                         return
                     if not reboot_requested:
                         error_msg = (
                             f"Stock PS5 disconnected (0x94) without downloading any save files "
                             f"(files_sent={gfp5_files_sent}, cmd_0xb3={saw_b3}). Make sure the existing save "
-                            "is deleted on Stock PS5 first and Saved Data is selected on the Data Transfer "
+                            "is deleted on Stock PS5 first and User Data is selected on the Data Transfer "
                             "screen before starting transfer."
                         )
                         return
@@ -556,7 +770,11 @@ class StockClient:
                     else:
                         error_msg = "Stock PS5 ended reboot session without downloading any save files."
                     return
-                if saw_b3 and gfp5_files_sent > 0 and not reboot_requested and "session ended:" in lower:
+                if (
+                    saw_b3
+                    and gfp5_files_sent > 0
+                    and ("session ended:" in lower or "waiting for the next command connection" in lower)
+                ):
                     completed = True
                     return
                 if "[cmd] session ended:" in lower and not saw_b3 and not reboot_requested:

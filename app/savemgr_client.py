@@ -39,7 +39,28 @@ class SaveMgrClient:
     def list_users(self) -> list[dict]:
         with self._client() as client:
             data = self._get_json(client, "/api/users")
-        return list(data.get("users", []))
+        users: list[dict] = []
+        for entry in list(data.get("users", [])):
+            item = dict(entry)
+            aid = str(item.get("account_id", "") or "").strip().lower()
+            if len(aid) == 16 and all(ch in "0123456789abcdef" for ch in aid) and aid != "0000000000000000":
+                item["account_id"] = aid
+            else:
+                item.pop("account_id", None)
+            users.append(item)
+        return users
+
+    def get_current_account(self) -> dict | None:
+        try:
+            with self._client() as client:
+                data = self._get_json(client, "/api/account_current")
+        except Exception:
+            return None
+        uid = str(data.get("user_id", "") or "").strip().lower()
+        aid = str(data.get("account_id", "") or "").strip().lower()
+        if len(uid) == 8 and len(aid) == 16 and aid != "0000000000000000":
+            return {"user_id": uid, "user_name": data.get("user_name") or uid, "account_id": aid}
+        return None
 
     def list_saves(self) -> list[dict]:
         with self._client() as client:

@@ -117,3 +117,83 @@ def test_job_retry_endpoint(tmp_path: Path) -> None:
     job_id, _ = orch._begin_job("transfer", "Waiting")
     assert client.post(f"/api/jobs/{job_id}/retry").status_code == 200
     assert orch._retry_event.is_set() is True
+
+
+def test_games_overview_account_detect_and_startup_recovery(tmp_path: Path) -> None:
+    import sqlite3
+    from contextlib import closing
+    from app.backup_manager import BackupManager
+    from tests.conftest import build_synthetic_sfo
+
+    data_dir = tmp_path / "data"
+    bak_mgr = BackupManager(data_dir / "backups")
+    stale = bak_mgr.create_bundle("modded_to_stock", "PPSA38500", "PPSA01547", "2ce94b4d2e264c29", "3211cfffc7e69851", "stock")
+    (data_dir / "staging" / "job-leftover").mkdir(parents=True)
+    (data_dir / "staging" / "job-leftover" / "temp.bin").write_bytes(b"123")
+
+    app = create_app(data_dir=data_dir)
+    assert bak_mgr.load_manifest(stale.id).status == "failed"
+    assert not (data_dir / "staging" / "job-leftover").exists()
+
+    client = TestClient(app)
+    # Seed Stock metadata with PPSA01547 and Modded with PPSA38500 (cross-region sibling)
+    import shutil
+    from app.stock_client import VENDOR_GARLIC_ROOT
+    meta_dir = data_dir / "stock_profile" / "Transfer-Metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(VENDOR_GARLIC_ROOT / "poc" / "templates" / "single-save.db", meta_dir / "metadata.db")
+    with closing(sqlite3.connect(meta_dir / "metadata.db")) as conn, conn:
+        conn.execute("UPDATE user_info_tbl SET user_id = ?, account_id = ?, user_name = ?", (int("1e4fdf1a", 16), int("3211cfffc7e69851", 16), "L44TXF"))
+        conn.execute("DELETE FROM dir_entry_info_tbl")
+        conn.execute("INSERT INTO dir_entry_info_tbl VALUES (100, '/user/home/1e4fdf1a/savedata_prospero/PPSA01547/', 1, 3, 0, '', '', 1024, 1024, 1024, 0)")
+
+    cfg = app.state.config_store.load()
+    cfg.modded.ip = "192.168.1.50"
+    cfg.modded.user_id_hex = "19acb988"
+    cfg.stock.user_id_hex = "1e4fdf1a"
+    app.state.config_store.save(cfg)
+
+    class _FakeSaveMgr:
+        def list_users(self):
+            return [{"id": "19acb988", "name": "ModMain", "account_id": "2ce94b4d2e264c29"}]
+
+        def list_saves(self):
+            return [{"uid": "19acb988", "title_id": "PPSA38500", "title_name": "GTA6", "type": "ps5", "backup": False, "usb": False}]
+
+        def list_user_ps5_saves(self, uid):
+            return self.list_saves()
+
+        def get_current_account(self):
+            return None
+
+    app.state.savemgr_factory = lambda host, port: _FakeSaveMgr()
+    games_res = client.get("/api/games")
+    assert games_res.status_code == 200
+    gdata = games_res.json()
+    assert gdata["stock_synced"] is True
+    assert [g["title_id"] for g in gdata["stock_games"]] == ["PPSA01547"]
+    assert [g["title_id"] for g in gdata["modded_games"]] == ["PPSA38500"]
+    assert any(
+        m["stock_title_id"] == "PPSA01547" and m["modded_title_id"] == "PPSA38500" and m["match_type"] == "cross_region"
+        for m in gdata["auto_matches"]
+    )
+
+    # Account ID detection via SFO bytes and USB path
+    sfo = build_synthetic_sfo("PPSA01547", "3211cfffc7e69851")
+    det_sfo = client.post("/api/detect-account-id/sfo", content=sfo)
+    assert det_sfo.status_code == 200
+    assert det_sfo.json()["accounts"][0]["account_id_hex"] == "3211cfffc7e69851"
+
+    usb_dir = tmp_path / "usb_scan" / "PS4" / "SAVEDATA" / "deadbeef01020304"
+    usb_dir.mkdir(parents=True)
+    det_path = client.post("/api/detect-account-id/path", json={"path": str(tmp_path / "usb_scan")})
+    assert det_path.status_code == 200
+    assert det_path.json()["accounts"][0]["account_id_hex"] == "deadbeef01020304"
+
+    # Unified ELF download endpoint
+    fake_elf = tmp_path / "fake.elf"
+    fake_elf.write_bytes(b"\x7fELF" + b"\x00" * 16)
+    app.state.unified_elf_path = fake_elf
+    elf_res = client.get("/api/payload/ps5-save-transfer.elf")
+    assert elf_res.status_code == 200
+    assert elf_res.content.startswith(b"\x7fELF")

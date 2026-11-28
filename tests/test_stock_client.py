@@ -347,3 +347,154 @@ def test_run_stock_browse_retries_byte_reversed_on_0x11(tmp_path: Path, monkeypa
             profile,
             "5198e6c7ffcf1132",
         )
+
+
+def test_run_stock_upload_server_accepts_reboot_flow_b0_93_b3_94(tmp_path: Path, monkeypatch) -> None:
+    fake_source = tmp_path / "fake_source_reboot.py"
+    fake_source.write_text(
+        """
+print("[tcp] source listening on 1004; select PS5SaveTransfer on the PS5", flush=True)
+print("[cmd] response complete cmd=0xb0", flush=True)
+print("[cmd] response complete cmd=0x93", flush=True)
+print("[data] GFP5 file complete id=65536 bytes=6291456", flush=True)
+print("[cmd] response complete cmd=0xb3", flush=True)
+print("[cmd] response complete cmd=0x94", flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    import subprocess as stdlib_subprocess
+    real_popen = stdlib_subprocess.Popen
+
+    class _FakePopen:
+        def __init__(self, cmd, **kwargs):
+            self.real = real_popen([sys.executable, str(fake_source)], **kwargs)
+            self.stdin = self.real.stdin
+            self.stdout = self.real.stdout
+
+        def poll(self):
+            return self.real.poll()
+
+        def wait(self, timeout=None):
+            return self.real.wait(timeout=timeout)
+
+        def terminate(self):
+            return self.real.terminate()
+
+        def kill(self):
+            return self.real.kill()
+
+    monkeypatch.setattr("app.stock_client.subprocess.Popen", _FakePopen)
+    client = StockClient(python_bin=sys.executable)
+    ok = client.run_stock_upload_server(
+        tmp_path,
+        tmp_path / "meta.db",
+        tmp_path / "manifest.json",
+        "192.168.1.60",
+        9022,
+        system_version="14230000",
+        cancel_event=threading.Event(),
+    )
+    assert ok is True
+
+
+def test_detect_account_ids_from_ps4_usb_and_sfo(tmp_path: Path) -> None:
+    from tests.conftest import build_synthetic_sfo
+
+    usb = tmp_path / "USB"
+    (usb / "PS4" / "SAVEDATA" / "3211cfffc7e69851" / "CUSA00419").mkdir(parents=True)
+    sfo_bytes = build_synthetic_sfo("PPSA01547", "2ce94b4d2e264c29")
+    sfo_file = usb / "PS4" / "SAVEDATA" / "3211cfffc7e69851" / "param.sfo"
+    sfo_file.write_bytes(sfo_bytes)
+
+    client = StockClient()
+    by_sfo = client.detect_account_id_from_sfo_bytes(sfo_bytes)
+    assert by_sfo is not None
+    assert by_sfo["account_id_hex"] == "2ce94b4d2e264c29"
+    assert by_sfo["decimal"] == str(int("2ce94b4d2e264c29", 16))
+
+    detected = client.detect_account_ids_from_path(usb)
+    aids = {d["account_id_hex"] for d in detected}
+    assert aids == {"3211cfffc7e69851", "2ce94b4d2e264c29"}
+
+
+def test_run_stock_browse_interactive_selection_and_prefix(tmp_path: Path, monkeypatch) -> None:
+    profile = tmp_path / "stock_profile"
+    meta_dir = profile / "Transfer-Metadata"
+    meta_dir.mkdir(parents=True)
+    shutil.copyfile(VENDOR_GARLIC_ROOT / "poc" / "templates" / "single-save.db", meta_dir / "metadata.db")
+    with closing(sqlite3.connect(meta_dir / "metadata.db")) as conn, conn:
+        conn.execute(
+            "UPDATE user_info_tbl SET user_id = ?, account_id = ?, uuid = ?",
+            (int("18c60ea2", 16), int("3211cfffc7e69851", 16), "3211cfffc7e69851"),
+        )
+    client = StockClient(python_bin=sys.executable)
+    client.pairing_prefix_path(profile).write_bytes(b"\xaa" * 32)
+    assert client.has_pairing_prefix(profile) is True
+
+    fake_script = tmp_path / "fake_dt_live.py"
+    fake_script.write_text(
+        """
+import json, sys
+from pathlib import Path
+opts = json.loads(sys.stdin.readline())
+assert opts["approvalPrefixPath"].endswith("pairing.prefix")
+assert opts["hostId"] == "78c881d04cc8"
+assert opts["systemVersion"] == "14230000"
+assert opts["waitForSelection"] is True
+print(json.dumps({"type": "entries", "entries": [{"id": 100, "kind": "save", "title": "PPSA01547", "owner": "18c60ea2", "size": 123}], "users": [{"id": "18c60ea2", "name": "L44TXF"}]}), flush=True)
+print(json.dumps({"type": "ready"}), flush=True)
+sel = json.loads(sys.stdin.readline())
+assert sel == {"entryIds": [100]}
+out = Path(opts["output"])
+save_file = out / "Saves" / "18c60ea2" / "PPSA01547" / "sdimg_SLOT0"
+save_file.parent.mkdir(parents=True, exist_ok=True)
+save_file.write_bytes(b"LIVE_SAVE")
+m_dir = out / "Transfer-Metadata" / "100"
+m_dir.mkdir(parents=True, exist_ok=True)
+(m_dir / "manifest.json").write_text(json.dumps({
+    "entry_id": 100,
+    "files": [{"file": "sdimg_SLOT0", "path": "/user/home/18c60ea2/savedata_prospero/PPSA01547/sdimg_SLOT0", "size": 9, "header": "00"}],
+    "100": {"files": [{"file": "sdimg_SLOT0", "path": "/user/home/18c60ea2/savedata_prospero/PPSA01547/sdimg_SLOT0", "size": 9, "header": "00"}], "final_header": "00"},
+}))
+print(json.dumps({"type": "downloaded", "entryIds": [100]}), flush=True)
+assert json.loads(sys.stdin.readline()) == {"action": "finish"}
+print(json.dumps({"type": "done", "consoleDisconnected": True}), flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    import subprocess as stdlib_subprocess
+    real_popen = stdlib_subprocess.Popen
+
+    class _FakePopen:
+        def __init__(self, cmd, **kwargs):
+            self.real = real_popen([sys.executable, str(fake_script)], **kwargs)
+            self.stdin = self.real.stdin
+            self.stdout = self.real.stdout
+
+        def poll(self):
+            return self.real.poll()
+
+        def wait(self, timeout=None):
+            return self.real.wait(timeout=timeout)
+
+        def terminate(self):
+            return self.real.terminate()
+
+        def kill(self):
+            return self.real.kill()
+
+    monkeypatch.setattr("app.stock_client.subprocess.Popen", _FakePopen)
+    res = client.run_stock_browse_or_download(
+        "192.168.1.92",
+        "192.168.1.50",
+        9022,
+        profile,
+        "",
+        host_id="78c881d04cc8",
+        system_version="14230000",
+        selection_provider=lambda entries, users: [entries[0]["id"]],
+    )
+    assert res.found is True
+    assert [p.name for p in res.files] == ["sdimg_SLOT0"]

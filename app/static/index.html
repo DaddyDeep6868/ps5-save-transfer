@@ -13,10 +13,8 @@
       <h1>PS5 Save Transfer</h1>
     </div>
     <div class="health-bar" id="healthBar">
-      <span class="pill" id="pillSavemgr">SaveMgr: …</span>
-      <span class="pill" id="pillWorker">Worker: …</span>
-      <span class="pill" id="pillStock">Stock Profile: …</span>
-      <button class="btn small secondary" id="btnSyncStock" type="button">Sync Stock Profile</button>
+      <span class="pill" id="pillModded">Modded PS5: …</span>
+      <span class="pill" id="pillStock">Stock PS5: …</span>
     </div>
   </header>
 
@@ -32,48 +30,94 @@
     <!-- TRANSFER TAB -->
     <section id="tab-transfer" class="tab-panel active">
       <div class="card">
-        <h2>1. Direction</h2>
+        <h2>1. Choose Transfer Direction</h2>
         <div class="direction-grid">
           <button class="dir-btn active" id="dirStockToModded" type="button">
-            <strong>Stock → Modded</strong>
-            <span>Pull from Stock PS5, import onto Modded PS5</span>
+            <strong>Stock PS5 → Modded PS5</strong>
+            <span>Reads Stock PS5 (safe) · Overwrites Modded PS5</span>
           </button>
           <button class="dir-btn" id="dirModdedToStock" type="button">
-            <strong>Modded → Stock</strong>
-            <span>Pull from Modded PS5, upload to Stock PS5</span>
+            <strong>Modded PS5 → Stock PS5</strong>
+            <span>Reads Modded PS5 (safe) · Overwrites Stock PS5</span>
           </button>
         </div>
       </div>
 
       <div class="card">
-        <h2>2. Game &amp; Region Pair</h2>
-        <div id="pairList" class="pair-list"></div>
+        <div class="row-between">
+          <h2>2. Pick Game to Sync</h2>
+          <button class="btn small secondary" id="btnRefreshGames" type="button">Refresh Games</button>
+        </div>
 
-        <details class="other-game" id="otherGameDetails">
-          <summary>Or choose another PS5 game (cross-region, same-region, or unplayed)</summary>
-          <div class="grid-2" style="margin-top:12px;">
-            <div>
-              <label for="stockTitleInput">Stock Title ID (PPSA#####)</label>
-              <input id="stockTitleInput" type="text" placeholder="e.g. PPSA01547" maxlength="9">
-            </div>
-            <div>
-              <label for="moddedTitleInput">Modded Title ID (PPSA#####)</label>
-              <input id="moddedTitleInput" type="text" placeholder="e.g. PPSA38500" maxlength="9">
-            </div>
+        <div id="autoMatchSection" class="game-section hidden">
+          <div class="section-label">Auto-Matched Games on Both Consoles</div>
+          <div id="autoMatchList" class="game-grid"></div>
+        </div>
+
+        <div id="sourceGamesSection" class="game-section">
+          <div class="row-between">
+            <div class="section-label" id="sourceGamesHeading">Games on Source Console</div>
+            <button class="btn small primary hidden" id="btnLiveStockTransfer" type="button">
+              Connect to Stock PS5 &amp; Pick Live (1 Session)
+            </button>
           </div>
-          <div class="title-tools">
-            <input id="titleSearchInput" type="search" placeholder="Search game name or PPSA ID in offline titles.db...">
-            <div id="titleSearchResults" class="search-results"></div>
-          </div>
+          <div id="sourceGameList" class="game-grid"></div>
+        </div>
+
+        <div id="pairSection" class="game-section hidden">
+          <div class="section-label">Saved Game Pairs</div>
+          <div id="pairList" class="pair-list"></div>
+        </div>
+
+        <div id="targetGamesSection" class="game-section">
+          <div class="section-label" id="targetGamesHeading">Target Game on Destination Console</div>
           <div id="siblingSuggestions" class="sibling-chips"></div>
-        </details>
+          <details class="other-game" id="otherGameDetails">
+            <summary>Enter or search custom Title IDs (cross-region or unplayed games)</summary>
+            <div class="grid-2" style="margin-top:12px;">
+              <div>
+                <label for="stockTitleInput">Stock Title ID (PPSA#####)</label>
+                <input id="stockTitleInput" type="text" placeholder="e.g. PPSA01547" maxlength="9">
+              </div>
+              <div>
+                <label for="moddedTitleInput">Modded Title ID (PPSA#####)</label>
+                <input id="moddedTitleInput" type="text" placeholder="e.g. PPSA38500" maxlength="9">
+              </div>
+            </div>
+            <div class="title-tools">
+              <input id="titleSearchInput" type="search" placeholder="Search game name or PPSA ID in offline titles.db...">
+              <div id="titleSearchResults" class="search-results"></div>
+            </div>
+          </details>
+        </div>
 
         <label class="checkbox-row hidden" id="skipStockBackupRow">
           <input type="checkbox" id="skipStockBackup">
-          <span>Game not yet played on Stock PS5 (skip Stock backup &amp; extra reboot)</span>
+          <span>Game has never been played on Stock PS5 (skip Stock backup &amp; extra reboot)</span>
         </label>
+      </div>
 
-        <div class="selected-summary" id="selectedSummary"></div>
+      <div class="card">
+        <h2>3. Confirm &amp; Start Transfer</h2>
+        <div class="flow-preview" id="flowPreview">
+          <div class="flow-box source">
+            <div class="flow-tag">FROM · READ ONLY</div>
+            <div class="flow-console" id="flowSourceConsole">Stock PS5</div>
+            <div class="flow-user muted" id="flowSourceUser">User: —</div>
+            <div class="flow-game" id="flowSourceGame">—</div>
+          </div>
+          <div class="flow-arrow">
+            <span class="arrow-glyph">══▶</span>
+            <span class="badge in_progress" id="flowModeBadge">Select a game</span>
+          </div>
+          <div class="flow-box target">
+            <div class="flow-tag warn">TO · WILL BE OVERWRITTEN</div>
+            <div class="flow-console" id="flowTargetConsole">Modded PS5</div>
+            <div class="flow-user muted" id="flowTargetUser">User: —</div>
+            <div class="flow-game" id="flowTargetGame">—</div>
+            <div class="muted" style="font-size:12px;margin-top:4px;" id="flowBackupNote">Backed up before overwriting</div>
+          </div>
+        </div>
         <button class="btn primary large" id="btnStartTransfer" type="button">Start Transfer</button>
       </div>
 
@@ -83,6 +127,7 @@
           <button class="btn small danger" id="btnCancelJob" type="button">Cancel</button>
         </div>
         <div id="promptBox" class="prompt-box hidden"></div>
+        <div id="liveSelectBox" class="live-select-box hidden"></div>
         <div id="stepList" class="step-list"></div>
         <details class="log-drawer">
           <summary>Live technical log</summary>
@@ -118,37 +163,77 @@
           <fieldset>
             <legend>Stock PS5 (Official Firmware)</legend>
             <label for="cfgStockIp">IP Address</label>
-            <input id="cfgStockIp" type="text" placeholder="192.168.1.50">
+            <input id="cfgStockIp" type="text" placeholder="192.168.1.92">
+            <div id="stockMetaInfo" class="muted" style="font-size:12px;margin-top:4px;"></div>
+
+            <div class="row-between" style="margin-top:10px;">
+              <label style="margin:0;">PSN Account ID &amp; User</label>
+              <button class="btn small secondary" id="btnPairStock" type="button">Pair Stock PS5 (No ID Needed)</button>
+            </div>
+            <div id="stockUserPicker" class="discover-results"></div>
+
+            <details class="other-game" style="margin-top:10px;">
+              <summary>Find PSN Account ID from PS4 USB or param.sfo</summary>
+              <label for="sfoFileInput">Upload a decrypted param.sfo file</label>
+              <input id="sfoFileInput" type="file" accept=".sfo,*/*">
+              <label for="usbPathInput">Or scan a PS4 USB backup folder (e.g. /Volumes/USB/PS4/SAVEDATA)</label>
+              <div class="row-between">
+                <input id="usbPathInput" type="text" placeholder="/Volumes/USB/PS4/SAVEDATA">
+                <button class="btn small secondary" id="btnScanUsb" type="button">Scan</button>
+              </div>
+              <div id="detectedAidResults" class="discover-results"></div>
+            </details>
+
             <label for="cfgStockAid">PSN Account ID (16-hex or decimal)</label>
-            <input id="cfgStockAid" type="text" maxlength="20">
-            <label for="cfgStockUid">Stock Local User ID (auto-filled by Sync)</label>
+            <input id="cfgStockAid" type="text" maxlength="20" placeholder="Optional if paired">
+            <label for="cfgStockUid">Stock Local User ID (8-hex, auto-filled)</label>
             <input id="cfgStockUid" type="text" placeholder="8-hex (optional)">
             <label for="cfgStockHw">Hardware ID (0 = auto)</label>
             <input id="cfgStockHw" type="number" min="0" max="3">
+            <div style="margin-top:10px;">
+              <button class="btn small secondary" id="btnSyncStock" type="button">Refresh Stock Save Cache</button>
+            </div>
           </fieldset>
 
           <fieldset>
             <legend>Modded PS5 (Jailbroken)</legend>
             <label for="cfgModdedIp">IP Address</label>
-            <input id="cfgModdedIp" type="text" placeholder="192.168.1.60">
-            <label for="cfgModdedAid">Account ID (16-hex)</label>
-            <input id="cfgModdedAid" type="text" maxlength="16">
-            <div class="row-between" style="margin-top:8px;">
-              <label for="cfgModdedUid" style="margin:0;">Modded User ID (8-hex)</label>
+            <input id="cfgModdedIp" type="text" placeholder="192.168.1.50">
+
+            <div class="row-between" style="margin-top:10px;">
+              <label for="cfgModdedUid" style="margin:0;">Select Profile (fills User + Account ID)</label>
               <button class="btn small secondary" id="btnLoadModdedUsers" type="button">Load Users</button>
             </div>
-            <input id="cfgModdedUid" type="text" placeholder="8-hex — click Load Users to pick">
             <div id="moddedUserPicker" class="discover-results"></div>
-            <div class="grid-2">
-              <div>
-                <label for="cfgSavemgrPort">SaveMgr Port</label>
-                <input id="cfgSavemgrPort" type="number" min="1" max="65535">
-              </div>
-              <div>
-                <label for="cfgLoaderPort">ELF Loader Port</label>
-                <input id="cfgLoaderPort" type="number" min="1" max="65535">
-              </div>
+            <label for="cfgModdedUid">Modded User ID (8-hex)</label>
+            <input id="cfgModdedUid" type="text" placeholder="8-hex — click Load Users above">
+            <label for="cfgModdedAid">Account ID (16-hex)</label>
+            <input id="cfgModdedAid" type="text" maxlength="20">
+
+            <div class="payload-box" id="payloadBox">
+              <strong>All-in-One Modded PS5 Payload</strong>
+              <p class="muted" style="margin:4px 0 8px;font-size:12px;">
+                Load <code>ps5-save-transfer.elf</code> once via Payload Manager — runs SaveMgr (:8082), Key Oracle (:9022), and Save Crypto (:9023) in a single ELF.
+              </p>
+              <a class="btn small secondary hidden" id="btnDownloadElf" href="/api/payload/ps5-save-transfer.elf" download="ps5-save-transfer.elf">
+                Download ps5-save-transfer.elf
+              </a>
+              <span id="payloadMissingMsg" class="muted hidden" style="font-size:12px;">ELF not built yet.</span>
             </div>
+
+            <details class="other-game" style="margin-top:10px;">
+              <summary>Advanced Ports</summary>
+              <div class="grid-2">
+                <div>
+                  <label for="cfgSavemgrPort">SaveMgr / Unified HTTP Port</label>
+                  <input id="cfgSavemgrPort" type="number" min="1" max="65535">
+                </div>
+                <div>
+                  <label for="cfgLoaderPort">ELF Loader Port</label>
+                  <input id="cfgLoaderPort" type="number" min="1" max="65535">
+                </div>
+              </div>
+            </details>
           </fieldset>
         </div>
 
@@ -168,7 +253,7 @@
       </div>
 
       <div class="card">
-        <h2>Saved Game Pairs</h2>
+        <h2>Saved Game Pairs (Optional Shortcuts)</h2>
         <div id="settingsPairList" class="pair-list"></div>
         <div class="grid-3" style="margin-top:12px;">
           <input id="newPairLabel" type="text" placeholder="Label (e.g. Elden Ring)">

@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   config: null,
   health: null,
+  games: null,
   stockSaves: [],
   direction: "stock_to_modded",
   selectedPairId: null,
@@ -48,6 +49,7 @@ function setDirection(dir) {
   state.direction = dir;
   $("dirStockToModded").classList.toggle("active", dir === "stock_to_modded");
   $("dirModdedToStock").classList.toggle("active", dir === "modded_to_stock");
+  renderGamesPicker();
   updateSkipCheckboxVisibility();
   updateSummary();
 }
@@ -61,12 +63,18 @@ function currentTitles() {
   };
 }
 
+function titleLabel(tid, list) {
+  if (!tid) return "—";
+  const found = (list || []).find((g) => g.title_id === tid);
+  return found && found.name && found.name !== tid ? `${found.name} (${tid})` : tid;
+}
+
 function updateSkipCheckboxVisibility() {
   const row = $("skipStockBackupRow");
   const synced = state.health?.stock?.profile_synced;
   const { stock } = currentTitles();
   const hasCached = state.stockSaves.some((s) => s.title_id.toUpperCase() === stock);
-  if (state.direction === "modded_to_stock" && synced && !hasCached) {
+  if (state.direction === "modded_to_stock" && synced && stock && !hasCached) {
     row.classList.remove("hidden");
   } else {
     row.classList.add("hidden");
@@ -76,62 +84,116 @@ function updateSkipCheckboxVisibility() {
 
 function updateSummary() {
   const { stock, modded } = currentTitles();
-  if (!stock || !modded) {
-    $("selectedSummary").textContent = "Enter both Stock and Modded PPSA Title IDs.";
-    return;
-  }
-  const same = stock === modded;
+  const stockUser = state.games?.stock_user
+    ? `${state.games.stock_user.name} (${state.games.stock_user.id})`
+    : state.config?.stock?.user_id_hex || "Auto-detect on connect";
+  const moddedUser = state.games?.modded_user
+    ? `${state.games.modded_user.name} (${state.games.modded_user.id})`
+    : state.config?.modded?.user_id_hex || "Auto-detect";
+
+  const stockLabel = titleLabel(stock, state.games?.stock_games);
+  const moddedLabel = titleLabel(modded, state.games?.modded_games);
+  const same = stock && modded && stock === modded;
+
   if (state.direction === "stock_to_modded") {
-    $("selectedSummary").innerHTML = `<strong>Stock (${stock})</strong> → <strong>Modded (${modded})</strong> · ${
-      same ? "Same Title ID (resign Account ID only)" : "Cross-region (decrypt → patch SFO → re-encrypt)"
-    }`;
+    $("flowSourceConsole").textContent = "Stock PS5";
+    $("flowSourceUser").textContent = `User: ${stockUser}`;
+    $("flowSourceGame").textContent = stockLabel;
+    $("flowTargetConsole").textContent = "Modded PS5";
+    $("flowTargetUser").textContent = `User: ${moddedUser}`;
+    $("flowTargetGame").textContent = moddedLabel;
+    $("flowBackupNote").textContent = "Existing Modded save is backed up before overwriting";
+    $("btnStartTransfer").textContent =
+      stock && modded
+        ? `Transfer Stock (${stock}) → Overwrite Modded (${modded})`
+        : "Pick a Game Above (or Use Connect & Pick Live)";
   } else {
-    $("selectedSummary").innerHTML = `<strong>Modded (${modded})</strong> → <strong>Stock (${stock})</strong> · ${
-      same ? "Same Title ID (resign Account ID only)" : "Cross-region (decrypt → patch SFO → re-encrypt)"
-    }`;
+    $("flowSourceConsole").textContent = "Modded PS5";
+    $("flowSourceUser").textContent = `User: ${moddedUser}`;
+    $("flowSourceGame").textContent = moddedLabel;
+    $("flowTargetConsole").textContent = "Stock PS5";
+    $("flowTargetUser").textContent = `User: ${stockUser}`;
+    $("flowTargetGame").textContent = stockLabel;
+    $("flowBackupNote").textContent = $("skipStockBackup").checked
+      ? "Skipping Stock backup (unplayed game)"
+      : "Existing Stock save is backed up before upload";
+    $("btnStartTransfer").textContent =
+      stock && modded
+        ? `Transfer Modded (${modded}) → Overwrite Stock (${stock})`
+        : "Pick a Game Above to Start Transfer";
+  }
+
+  $("btnStartTransfer").disabled = !(stock && modded);
+  const badge = $("flowModeBadge");
+  if (!stock || !modded) {
+    badge.textContent = "Select a game";
+  } else {
+    badge.textContent = same ? "Same Region · Fast Resign" : "Cross-Region · Re-Region";
   }
   updateSkipCheckboxVisibility();
 }
 
+$("skipStockBackup").addEventListener("change", updateSummary);
+
 $("stockTitleInput").addEventListener("input", () => {
   state.selectedPairId = null;
   renderPairLists();
+  renderGamesPicker();
   updateSummary();
   loadSiblings($("stockTitleInput").value.trim().toUpperCase(), "modded");
 });
 $("moddedTitleInput").addEventListener("input", () => {
   state.selectedPairId = null;
   renderPairLists();
+  renderGamesPicker();
   updateSummary();
+  loadSiblings($("moddedTitleInput").value.trim().toUpperCase(), "stock");
 });
 
 async function loadSiblings(tid, fillTarget) {
   const box = $("siblingSuggestions");
   if (!/^PPSA\d{5}$/.test(tid)) {
-    box.innerHTML = "";
+    box.replaceChildren();
     return;
   }
   try {
     const data = await api(`/api/titles/${encodeURIComponent(tid)}/siblings`);
-    if (!data.siblings?.length) {
-      box.innerHTML = "";
-      return;
+    const destGames =
+      fillTarget === "modded" ? state.games?.modded_games || [] : state.games?.stock_games || [];
+    const destSet = new Set(destGames.map((g) => g.title_id));
+    const currentDest = fillTarget === "modded" ? currentTitles().modded : currentTitles().stock;
+
+    box.replaceChildren();
+    const candidates = [];
+    if (tid) {
+      candidates.push({
+        title_id: tid,
+        region: data.current?.region || "Same",
+        name: `${data.current?.name || tid} (Same Title ID)`,
+        installed: destSet.has(tid),
+      });
     }
-    box.innerHTML = data.siblings
-      .map(
-        (s) =>
-          `<button class="chip" type="button" data-tid="${s.title_id}">${s.region || "?"} · ${s.title_id} — ${s.name}</button>`
-      )
-      .join("");
-    box.querySelectorAll(".chip").forEach((ch) => {
-      ch.onclick = () => {
-        if (fillTarget === "modded") $("moddedTitleInput").value = ch.dataset.tid;
-        else $("stockTitleInput").value = ch.dataset.tid;
+    for (const s of data.siblings || []) {
+      candidates.push({ ...s, installed: destSet.has(s.title_id) });
+    }
+    candidates.sort((a, b) => Number(b.installed) - Number(a.installed));
+
+    for (const s of candidates) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `chip ${currentDest === s.title_id ? "selected" : ""}`;
+      btn.textContent = `${s.region || "?"} · ${s.title_id} — ${s.name}${s.installed ? " [On Target]" : ""}`;
+      btn.onclick = () => {
+        if (fillTarget === "modded") $("moddedTitleInput").value = s.title_id;
+        else $("stockTitleInput").value = s.title_id;
+        renderGamesPicker();
         updateSummary();
+        loadSiblings(tid, fillTarget);
       };
-    });
+      box.appendChild(btn);
+    }
   } catch {
-    box.innerHTML = "";
+    box.replaceChildren();
   }
 }
 
@@ -140,74 +202,195 @@ $("titleSearchInput").addEventListener("input", () => {
   clearTimeout(searchTimer);
   const q = $("titleSearchInput").value.trim();
   if (!q) {
-    $("titleSearchResults").innerHTML = "";
+    $("titleSearchResults").replaceChildren();
     return;
   }
   searchTimer = setTimeout(async () => {
     try {
       const data = await api(`/api/titles/search?q=${encodeURIComponent(q)}&limit=12`);
       const box = $("titleSearchResults");
-      box.innerHTML = (data.results || [])
-        .map(
-          (r) =>
-            `<button class="chip" type="button" data-tid="${r.title_id}">${r.region || "?"} · ${r.title_id} — ${r.name}</button>`
-        )
-        .join("");
-      box.querySelectorAll(".chip").forEach((ch) => {
-        ch.onclick = () => {
-          $("stockTitleInput").value = ch.dataset.tid;
-          if (!$("moddedTitleInput").value.trim()) $("moddedTitleInput").value = ch.dataset.tid;
+      box.replaceChildren();
+      for (const r of data.results || []) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip";
+        btn.textContent = `${r.region || "?"} · ${r.title_id} — ${r.name}`;
+        btn.onclick = () => {
+          if (state.direction === "stock_to_modded") {
+            $("stockTitleInput").value = r.title_id;
+            if (!$("moddedTitleInput").value.trim()) $("moddedTitleInput").value = r.title_id;
+            loadSiblings(r.title_id, "modded");
+          } else {
+            $("moddedTitleInput").value = r.title_id;
+            if (!$("stockTitleInput").value.trim()) $("stockTitleInput").value = r.title_id;
+            loadSiblings(r.title_id, "stock");
+          }
+          renderGamesPicker();
           updateSummary();
-          loadSiblings(ch.dataset.tid, "modded");
         };
-      });
+        box.appendChild(btn);
+      }
     } catch {
-      $("titleSearchResults").innerHTML = "";
+      $("titleSearchResults").replaceChildren();
     }
   }, 200);
 });
 
+function selectGamePairValues(stockTid, moddedTid) {
+  $("stockTitleInput").value = stockTid;
+  $("moddedTitleInput").value = moddedTid;
+  renderPairLists();
+  renderGamesPicker();
+  updateSummary();
+  if (state.direction === "stock_to_modded") loadSiblings(stockTid, "modded");
+  else loadSiblings(moddedTid, "stock");
+}
+
 function selectPair(pair) {
   state.selectedPairId = pair.id;
-  $("stockTitleInput").value = pair.stock_title_id;
-  $("moddedTitleInput").value = pair.modded_title_id;
-  renderPairLists();
-  updateSummary();
+  selectGamePairValues(pair.stock_title_id, pair.modded_title_id);
+}
+
+function renderGamesPicker() {
+  const g = state.games;
+  const { stock, modded } = currentTitles();
+  const isS2M = state.direction === "stock_to_modded";
+
+  $("btnLiveStockTransfer").classList.toggle("hidden", !isS2M);
+  $("sourceGamesHeading").textContent = isS2M
+    ? "Games on Stock PS5 (Source)"
+    : "Games on Modded PS5 (Source)";
+  $("targetGamesHeading").textContent = isS2M
+    ? "Target Game on Modded PS5 (Destination)"
+    : "Target Game on Stock PS5 (Destination)";
+
+  const autoSection = $("autoMatchSection");
+  const autoList = $("autoMatchList");
+  autoList.replaceChildren();
+  const matches = g?.auto_matches || [];
+  if (matches.length) {
+    autoSection.classList.remove("hidden");
+    for (const m of matches) {
+      const card = document.createElement("button");
+      card.type = "button";
+      const isSelected = stock === m.stock_title_id && modded === m.modded_title_id;
+      card.className = `game-card ${isSelected ? "selected" : ""}`;
+      const titleEl = document.createElement("div");
+      titleEl.className = "title";
+      titleEl.textContent = m.name;
+      const metaEl = document.createElement("div");
+      metaEl.className = "meta mono";
+      metaEl.textContent = isS2M
+        ? `${m.stock_title_id} → ${m.modded_title_id}`
+        : `${m.modded_title_id} → ${m.stock_title_id}`;
+      const tagEl = document.createElement("div");
+      tagEl.className = "meta";
+      tagEl.textContent = m.match_type === "same_region" ? "Same region on both PS5s" : "Cross-region pair detected";
+      card.append(titleEl, metaEl, tagEl);
+      card.onclick = () => selectGamePairValues(m.stock_title_id, m.modded_title_id);
+      autoList.appendChild(card);
+    }
+  } else {
+    autoSection.classList.add("hidden");
+  }
+
+  const srcList = $("sourceGameList");
+  srcList.replaceChildren();
+  const sourceItems = isS2M ? g?.stock_games || [] : g?.modded_games || [];
+  const destItems = isS2M ? g?.modded_games || [] : g?.stock_games || [];
+  const destTids = new Set(destItems.map((x) => x.title_id));
+
+  if (!sourceItems.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = isS2M
+      ? "No cached Stock game list yet — click 'Connect to Stock PS5 & Pick Live (1 Session)' on the right."
+      : "No saves found on Modded PS5 (check Modded PS5 IP & User in Settings).";
+    srcList.appendChild(empty);
+    return;
+  }
+
+  for (const item of sourceItems) {
+    const card = document.createElement("button");
+    card.type = "button";
+    const activeTid = isS2M ? stock : modded;
+    card.className = `game-card ${activeTid === item.title_id ? "selected" : ""}`;
+    const titleEl = document.createElement("div");
+    titleEl.className = "title";
+    titleEl.textContent = item.name;
+    const metaEl = document.createElement("div");
+    metaEl.className = "meta";
+    metaEl.textContent = `${item.region || "PS5"} · ${item.title_id}`;
+    const sizeEl = document.createElement("div");
+    sizeEl.className = "meta";
+    sizeEl.textContent = isS2M ? fmtBytes(item.size) : `${item.save_count} save file(s)`;
+    card.append(titleEl, metaEl, sizeEl);
+
+    card.onclick = () => {
+      const autoMatch = matches.find((m) =>
+        isS2M ? m.stock_title_id === item.title_id : m.modded_title_id === item.title_id
+      );
+      if (autoMatch) {
+        selectGamePairValues(autoMatch.stock_title_id, autoMatch.modded_title_id);
+      } else if (isS2M) {
+        const dest = destTids.has(item.title_id) ? item.title_id : item.title_id;
+        selectGamePairValues(item.title_id, dest);
+      } else {
+        const dest = destTids.has(item.title_id) ? item.title_id : item.title_id;
+        selectGamePairValues(dest, item.title_id);
+      }
+    };
+    srcList.appendChild(card);
+  }
 }
 
 function renderPairLists() {
   const pairs = state.config?.game_pairs || [];
-  $("pairList").innerHTML = pairs
-    .map(
-      (p) => `
-      <div class="pair-item ${state.selectedPairId === p.id ? "selected" : ""}" data-id="${p.id}">
-        <strong>${p.label}</strong>
-        <span class="mono">${p.stock_title_id} ↔ ${p.modded_title_id}</span>
-      </div>`
-    )
-    .join("");
-  $("pairList").querySelectorAll(".pair-item").forEach((el) => {
-    el.onclick = () => {
-      const found = pairs.find((p) => p.id === el.dataset.id);
-      if (found) selectPair(found);
-    };
-  });
+  $("pairSection").classList.toggle("hidden", pairs.length === 0);
+  $("pairList").replaceChildren();
+  for (const p of pairs) {
+    const row = document.createElement("div");
+    row.className = `pair-item ${state.selectedPairId === p.id ? "selected" : ""}`;
+    const strong = document.createElement("strong");
+    strong.textContent = p.label;
+    const span = document.createElement("span");
+    span.className = "mono";
+    span.textContent = `${p.stock_title_id} ↔ ${p.modded_title_id}`;
+    row.append(strong, span);
+    row.onclick = () => selectPair(p);
+    $("pairList").appendChild(row);
+  }
 
-  $("settingsPairList").innerHTML = pairs
-    .map(
-      (p) => `
-      <div class="pair-item">
-        <div><strong>${p.label}</strong> <span class="mono">${p.stock_title_id} ↔ ${p.modded_title_id}</span></div>
-        <button class="btn small danger" data-del="${p.id}" type="button">Remove</button>
-      </div>`
-    )
-    .join("");
-  $("settingsPairList").querySelectorAll("[data-del]").forEach((btn) => {
-    btn.onclick = async () => {
-      await api(`/api/game-pairs/${encodeURIComponent(btn.dataset.del)}`, { method: "DELETE" });
+  $("settingsPairList").replaceChildren();
+  for (const p of pairs) {
+    const row = document.createElement("div");
+    row.className = "pair-item";
+    const left = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = p.label + " ";
+    const span = document.createElement("span");
+    span.className = "mono";
+    span.textContent = `${p.stock_title_id} ↔ ${p.modded_title_id}`;
+    left.append(strong, span);
+    const delBtn = document.createElement("button");
+    delBtn.className = "btn small danger";
+    delBtn.type = "button";
+    delBtn.textContent = "Remove";
+    delBtn.onclick = async () => {
+      await api(`/api/game-pairs/${encodeURIComponent(p.id)}`, { method: "DELETE" });
       await loadConfig();
     };
-  });
+    row.append(left, delBtn);
+    $("settingsPairList").appendChild(row);
+  }
+}
+
+async function loadGamesOverview() {
+  try {
+    state.games = await api("/api/games");
+    renderGamesPicker();
+    updateSummary();
+  } catch {}
 }
 
 async function loadConfig() {
@@ -217,6 +400,9 @@ async function loadConfig() {
   $("cfgStockAid").value = c.stock.account_id_hex;
   $("cfgStockUid").value = c.stock.user_id_hex;
   $("cfgStockHw").value = c.stock.hardware_id;
+  $("stockMetaInfo").textContent = c.stock.host_id || c.stock.firmware
+    ? `Host ID: ${c.stock.host_id || "—"} · FW: ${c.stock.firmware || "—"}`
+    : "";
   $("cfgModdedIp").value = c.modded.ip;
   $("cfgModdedAid").value = c.modded.account_id_hex;
   $("cfgModdedUid").value = c.modded.user_id_hex;
@@ -229,6 +415,26 @@ async function loadConfig() {
     selectPair(c.game_pairs[0]);
   } else {
     renderPairLists();
+    updateSummary();
+  }
+}
+
+function renderStockUserPicker(users) {
+  const box = $("stockUserPicker");
+  box.replaceChildren();
+  if (!users || !users.length) return;
+  const currentUid = $("cfgStockUid").value.trim().toLowerCase();
+  for (const u of users) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `chip ${currentUid === String(u.id).toLowerCase() ? "selected" : ""}`;
+    chip.textContent = `${u.name || u.id} (${u.id})${u.account_id_hex ? ` · ${u.account_id_hex}` : ""}`;
+    chip.onclick = () => {
+      $("cfgStockUid").value = u.id;
+      if (u.account_id_hex) $("cfgStockAid").value = u.account_id_hex;
+      renderStockUserPicker(users);
+    };
+    box.appendChild(chip);
   }
 }
 
@@ -237,25 +443,39 @@ async function loadHealth() {
     const h = await api("/api/health");
     state.health = h;
 
-    const sm = $("pillSavemgr");
-    sm.textContent = h.modded.savemgr_reachable ? "SaveMgr: Ready" : "SaveMgr: Offline";
-    sm.className = `pill ${h.modded.savemgr_reachable ? "ok" : "bad"}`;
+    const pm = $("pillModded");
+    if (h.modded.unified_ready) {
+      pm.textContent = "Modded PS5: Ready (All-in-One)";
+      pm.className = "pill ok";
+    } else if (h.modded.savemgr_reachable) {
+      pm.textContent = "Modded PS5: SaveMgr Up (Auto-Deploy Worker)";
+      pm.className = "pill warn";
+    } else {
+      pm.textContent = "Modded PS5: Offline";
+      pm.className = "pill bad";
+    }
 
-    const wk = $("pillWorker");
-    const wkReady = h.modded.worker_ppr_ready && h.modded.worker_save_ready;
-    wk.textContent = wkReady ? "Local Worker: Ready" : "Local Worker: Auto-Deploy";
-    wk.className = `pill ${wkReady ? "ok" : "warn"}`;
+    const ps = $("pillStock");
+    if (h.stock.profile_synced) {
+      ps.textContent = `Stock PS5: Ready (${h.stock.save_count} saves cached)`;
+      ps.className = "pill ok";
+    } else if (h.stock.pairing_prefix_saved) {
+      ps.textContent = "Stock PS5: Paired (Ready)";
+      ps.className = "pill ok";
+    } else {
+      ps.textContent = "Stock PS5: Needs Setup / First Connect";
+      ps.className = "pill warn";
+    }
 
-    const st = $("pillStock");
-    st.textContent = h.stock.profile_synced
-      ? `Stock Profile: Synced (${h.stock.save_count} saves)`
-      : "Stock Profile: Not Synced";
-    st.className = `pill ${h.stock.profile_synced ? "ok" : "warn"}`;
+    $("btnDownloadElf").classList.toggle("hidden", !h.modded.payload_available);
+    $("payloadMissingMsg").classList.toggle("hidden", !!h.modded.payload_available);
 
+    renderStockUserPicker(h.stock.users || []);
     if (h.stock.profile_synced) {
       const inv = await api("/api/stock/saves");
       state.stockSaves = inv.saves || [];
     }
+    await loadGamesOverview();
     renderPendingBanner(h.pending_confirmations || []);
     updateSkipCheckboxVisibility();
 
@@ -269,32 +489,133 @@ function renderPendingBanner(pending) {
   const banner = $("pendingBanner");
   if (!pending.length) {
     banner.classList.add("hidden");
-    banner.innerHTML = "";
+    banner.replaceChildren();
     return;
   }
   const item = pending[0];
   banner.classList.remove("hidden");
-  banner.innerHTML = `
-    <div>
-      <strong>Test Required:</strong>
-      <span>${item.src_title_id} → ${item.dst_title_id} (${item.target_console.toUpperCase()} PS5). Launch the game to verify your save loads cleanly.</span>
-    </div>
-    <div class="backup-actions">
-      <button class="btn small ok" id="bannerConfirm" type="button">Confirm Working</button>
-      <button class="btn small danger" id="bannerRevert" type="button">Revert to Backup</button>
-    </div>`;
-  $("bannerConfirm").onclick = async () => {
+  banner.replaceChildren();
+  const textDiv = document.createElement("div");
+  const strong = document.createElement("strong");
+  strong.textContent = "Test Required: ";
+  const span = document.createElement("span");
+  span.textContent = `${item.src_title_id} → ${item.dst_title_id} (${item.target_console.toUpperCase()} PS5). Launch the game to verify your save loads cleanly.`;
+  textDiv.append(strong, span);
+
+  const actions = document.createElement("div");
+  actions.className = "backup-actions";
+  const cbtn = document.createElement("button");
+  cbtn.className = "btn small ok";
+  cbtn.type = "button";
+  cbtn.textContent = "Confirm Working";
+  cbtn.onclick = async () => {
     await api(`/api/backups/${encodeURIComponent(item.id)}/confirm`, { method: "POST" });
     await loadHealth();
     await loadBackups();
   };
-  $("bannerRevert").onclick = async () => {
+  const rbtn = document.createElement("button");
+  rbtn.className = "btn small danger";
+  rbtn.type = "button";
+  rbtn.textContent = "Revert to Backup";
+  rbtn.onclick = async () => {
     const res = await api("/api/jobs/revert", {
       method: "POST",
       body: JSON.stringify({ bundle_id: item.id }),
     });
     attachJobStream(res.job_id, `Revert ${item.dst_title_id}`);
   };
+  actions.append(cbtn, rbtn);
+  banner.append(textDiv, actions);
+}
+
+function renderLiveStockSelect(jobId, msg) {
+  const box = $("liveSelectBox");
+  box.classList.remove("hidden");
+  box.replaceChildren();
+  const title = document.createElement("strong");
+  title.textContent = msg.message || "Select a Stock PS5 save to transfer:";
+  box.appendChild(title);
+
+  const saves = msg.saves || [];
+  if (!saves.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "No PS5 saves found for the selected Stock user. Click Cancel to finish.";
+    box.appendChild(p);
+    return;
+  }
+
+  let selectedEntry = saves[0];
+  let chosenModdedTid = saves[0].suggested_modded_title_id || saves[0].title_id;
+
+  const grid = document.createElement("div");
+  grid.className = "game-grid";
+  grid.style.marginTop = "10px";
+
+  const targetRow = document.createElement("div");
+  targetRow.style.marginTop = "10px";
+  const targetLabel = document.createElement("label");
+  targetLabel.textContent = "Destination Modded Title ID (PPSA#####):";
+  const targetInput = document.createElement("input");
+  targetInput.type = "text";
+  targetInput.maxLength = 9;
+  targetInput.value = chosenModdedTid;
+  targetRow.append(targetLabel, targetInput);
+
+  function repaintCards() {
+    grid.querySelectorAll(".game-card").forEach((el) => {
+      el.classList.toggle("selected", Number(el.dataset.entryId) === selectedEntry.entry_id);
+    });
+  }
+
+  for (const s of saves) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.dataset.entryId = String(s.entry_id);
+    card.className = `game-card ${s.entry_id === selectedEntry.entry_id ? "selected" : ""}`;
+    const t = document.createElement("div");
+    t.className = "title";
+    t.textContent = s.name || s.title_id;
+    const m = document.createElement("div");
+    m.className = "meta";
+    m.textContent = `${s.region || "PS5"} · ${s.title_id} · ${s.owner_name || s.owner}`;
+    const sz = document.createElement("div");
+    sz.className = "meta";
+    sz.textContent = fmtBytes(s.size);
+    card.append(t, m, sz);
+    card.onclick = () => {
+      selectedEntry = s;
+      chosenModdedTid = s.suggested_modded_title_id || s.title_id;
+      targetInput.value = chosenModdedTid;
+      repaintCards();
+    };
+    grid.appendChild(card);
+  }
+
+  const goBtn = document.createElement("button");
+  goBtn.type = "button";
+  goBtn.className = "btn primary";
+  goBtn.style.marginTop = "10px";
+  goBtn.textContent = "Download & Transfer Selected Save → Modded PS5";
+  goBtn.onclick = async () => {
+    goBtn.disabled = true;
+    try {
+      await api(`/api/jobs/${encodeURIComponent(jobId)}/select`, {
+        method: "POST",
+        body: JSON.stringify({
+          entry_id: selectedEntry.entry_id,
+          stock_title_id: selectedEntry.title_id,
+          modded_title_id: targetInput.value.trim().toUpperCase(),
+        }),
+      });
+      box.classList.add("hidden");
+    } catch (err) {
+      goBtn.disabled = false;
+      alert(err.message);
+    }
+  };
+
+  box.append(grid, targetRow, goBtn);
 }
 
 function attachJobStream(jobId, title) {
@@ -302,9 +623,10 @@ function attachJobStream(jobId, title) {
   state.activeJobId = jobId;
   $("jobCard").classList.remove("hidden");
   $("jobTitle").textContent = title || "Job Progress";
-  $("stepList").innerHTML = "";
+  $("stepList").replaceChildren();
   $("jobLog").textContent = "";
   $("promptBox").classList.add("hidden");
+  $("liveSelectBox").classList.add("hidden");
   $("btnCancelJob").disabled = false;
 
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/events`);
@@ -320,6 +642,8 @@ function attachJobStream(jobId, title) {
     } else if (msg.type === "log") {
       $("jobLog").textContent += `${msg.message}\n`;
       $("jobLog").scrollTop = $("jobLog").scrollHeight;
+    } else if (msg.type === "stock_select") {
+      renderLiveStockSelect(jobId, msg);
     } else if (msg.type === "prompt") {
       const p = $("promptBox");
       p.classList.remove("hidden", "upload-warn");
@@ -360,20 +684,34 @@ function attachJobStream(jobId, title) {
       }
     } else if (msg.type === "prompt_clear") {
       $("promptBox").classList.add("hidden");
+      $("liveSelectBox").classList.add("hidden");
     } else if (msg.type === "done" || msg.type === "error") {
       const div = document.createElement("div");
       div.className = `step-item ${msg.type === "done" ? "done" : "error"}`;
       div.textContent = msg.message;
       $("stepList").appendChild(div);
       $("promptBox").classList.add("hidden");
+      $("liveSelectBox").classList.add("hidden");
       $("btnCancelJob").disabled = true;
       es.close();
       state.activeEventSource = null;
+      await loadConfig();
       await loadHealth();
       await loadBackups();
     }
   };
 }
+
+$("btnRefreshGames").onclick = loadGamesOverview;
+
+$("btnLiveStockTransfer").onclick = async () => {
+  try {
+    const res = await api("/api/jobs/stock-browse-transfer", { method: "POST" });
+    attachJobStream(res.job_id, "Browse Stock PS5 & Transfer → Modded (1 Session)");
+  } catch (err) {
+    alert(err.message);
+  }
+};
 
 $("btnStartTransfer").onclick = async () => {
   const { stock, modded } = currentTitles();
@@ -401,7 +739,21 @@ $("btnStartTransfer").onclick = async () => {
 $("btnSyncStock").onclick = async () => {
   try {
     const res = await api("/api/jobs/sync-stock", { method: "POST" });
-    attachJobStream(res.job_id, "Sync Stock PS5 Profile");
+    document.querySelector('[data-tab="transfer"]').click();
+    attachJobStream(res.job_id, "Refresh Stock PS5 Save Cache");
+  } catch (err) {
+    alert(err.message);
+  }
+};
+
+$("btnPairStock").onclick = async () => {
+  try {
+    const res = await api("/api/jobs/pair-stock", {
+      method: "POST",
+      body: JSON.stringify({ stock_ip: $("cfgStockIp").value.trim() }),
+    });
+    document.querySelector('[data-tab="transfer"]').click();
+    attachJobStream(res.job_id, "Pair Stock PS5 (No Account ID)");
   } catch (err) {
     alert(err.message);
   }
@@ -412,57 +764,131 @@ $("btnCancelJob").onclick = async () => {
   await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: "POST" }).catch(() => {});
 };
 
+function renderDetectedAccountChips(accounts) {
+  const box = $("detectedAidResults");
+  box.replaceChildren();
+  if (!accounts || !accounts.length) {
+    const span = document.createElement("span");
+    span.className = "muted";
+    span.textContent = "No non-zero PSN Account IDs found there.";
+    box.appendChild(span);
+    return;
+  }
+  for (const a of accounts) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "chip";
+    chip.textContent = `Use ${a.account_id_hex} (decimal ${a.decimal})${a.title_id ? ` · ${a.title_id}` : ""}`;
+    chip.onclick = () => {
+      $("cfgStockAid").value = a.account_id_hex;
+    };
+    box.appendChild(chip);
+  }
+}
+
+$("sfoFileInput").addEventListener("change", async (ev) => {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  try {
+    const buf = await file.arrayBuffer();
+    const res = await fetch("/api/detect-account-id/sfo", { method: "POST", body: buf });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    renderDetectedAccountChips(data.accounts);
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+$("btnScanUsb").onclick = async () => {
+  const pathVal = $("usbPathInput").value.trim();
+  if (!pathVal) return;
+  try {
+    const data = await api("/api/detect-account-id/path", {
+      method: "POST",
+      body: JSON.stringify({ path: pathVal }),
+    });
+    renderDetectedAccountChips(data.accounts);
+  } catch (err) {
+    alert(err.message);
+  }
+};
+
 async function loadBackups() {
   const data = await api("/api/backups");
   $("backupDiskUsage").textContent = `${fmtBytes(data.total_size_bytes)} used`;
   const list = $("backupList");
+  list.replaceChildren();
   if (!data.bundles.length) {
-    list.innerHTML = '<div class="muted">No backups yet.</div>';
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "No backups yet.";
+    list.appendChild(empty);
     return;
   }
-  list.innerHTML = data.bundles
-    .map(
-      (b) => `
-      <div class="backup-card">
-        <div>
-          <span class="badge ${b.status}">${b.status.replace("_", " ")}</span>
-          <strong style="margin-left:8px;">${b.direction === "stock_to_modded" ? "Stock → Modded" : "Modded → Stock"}</strong>
-          <div class="mono" style="margin-top:4px;">${b.src_title_id} → ${b.dst_title_id} · ${fmtBytes(b.size_bytes)}</div>
-          <div class="muted">${new Date(b.created_at).toLocaleString()} · Target backup: ${b.target_existed ? `${b.target_files.length} file(s)` : "none (unplayed)"}</div>
-        </div>
-        <div class="backup-actions">
-          ${b.status === "pending_confirmation" ? `<button class="btn small ok" data-confirm="${b.id}" type="button">Confirm Working</button>` : ""}
-          ${b.target_existed && b.status !== "in_progress" ? `<button class="btn small danger" data-revert="${b.id}" type="button">Revert</button>` : ""}
-          <button class="btn small secondary" data-delete="${b.id}" type="button">Delete</button>
-        </div>
-      </div>`
-    )
-    .join("");
+  for (const b of data.bundles) {
+    const card = document.createElement("div");
+    card.className = "backup-card";
+    const info = document.createElement("div");
+    const badge = document.createElement("span");
+    badge.className = `badge ${b.status}`;
+    badge.textContent = b.status.replace("_", " ");
+    const dirStrong = document.createElement("strong");
+    dirStrong.style.marginLeft = "8px";
+    dirStrong.textContent = b.direction === "stock_to_modded" ? "Stock → Modded" : "Modded → Stock";
+    const line1 = document.createElement("div");
+    line1.className = "mono";
+    line1.style.marginTop = "4px";
+    line1.textContent = `${b.src_title_id} → ${b.dst_title_id} · ${fmtBytes(b.size_bytes)}`;
+    const line2 = document.createElement("div");
+    line2.className = "muted";
+    line2.textContent = `${new Date(b.created_at).toLocaleString()} · Target backup: ${
+      b.target_existed ? `${b.target_files.length} file(s)` : "none (unplayed)"
+    }`;
+    info.append(badge, dirStrong, line1, line2);
 
-  list.querySelectorAll("[data-confirm]").forEach((btn) => {
-    btn.onclick = async () => {
-      await api(`/api/backups/${encodeURIComponent(btn.dataset.confirm)}/confirm`, { method: "POST" });
+    const actions = document.createElement("div");
+    actions.className = "backup-actions";
+    if (b.status === "pending_confirmation") {
+      const cbtn = document.createElement("button");
+      cbtn.className = "btn small ok";
+      cbtn.type = "button";
+      cbtn.textContent = "Confirm Working";
+      cbtn.onclick = async () => {
+        await api(`/api/backups/${encodeURIComponent(b.id)}/confirm`, { method: "POST" });
+        await loadHealth();
+        await loadBackups();
+      };
+      actions.appendChild(cbtn);
+    }
+    if (b.target_existed && b.status !== "in_progress") {
+      const rbtn = document.createElement("button");
+      rbtn.className = "btn small danger";
+      rbtn.type = "button";
+      rbtn.textContent = "Revert";
+      rbtn.onclick = async () => {
+        const res = await api("/api/jobs/revert", {
+          method: "POST",
+          body: JSON.stringify({ bundle_id: b.id }),
+        });
+        document.querySelector('[data-tab="transfer"]').click();
+        attachJobStream(res.job_id, "Revert Backup");
+      };
+      actions.appendChild(rbtn);
+    }
+    const dbtn = document.createElement("button");
+    dbtn.className = "btn small secondary";
+    dbtn.type = "button";
+    dbtn.textContent = "Delete";
+    dbtn.onclick = async () => {
+      await api(`/api/backups/${encodeURIComponent(b.id)}`, { method: "DELETE" });
       await loadHealth();
       await loadBackups();
     };
-  });
-  list.querySelectorAll("[data-revert]").forEach((btn) => {
-    btn.onclick = async () => {
-      const res = await api("/api/jobs/revert", {
-        method: "POST",
-        body: JSON.stringify({ bundle_id: btn.dataset.revert }),
-      });
-      document.querySelector('[data-tab="transfer"]').click();
-      attachJobStream(res.job_id, "Revert Backup");
-    };
-  });
-  list.querySelectorAll("[data-delete]").forEach((btn) => {
-    btn.onclick = async () => {
-      await api(`/api/backups/${encodeURIComponent(btn.dataset.delete)}`, { method: "DELETE" });
-      await loadHealth();
-      await loadBackups();
-    };
-  });
+    actions.appendChild(dbtn);
+    card.append(info, actions);
+    list.appendChild(card);
+  }
 }
 
 $("btnSaveSettings").onclick = async () => {
@@ -519,29 +945,37 @@ $("btnDiscover").onclick = async () => {
   $("discoverResults").innerHTML = '<span class="muted">Scanning LAN...</span>';
   const data = await api("/api/discover", { method: "POST" });
   const consoles = data.consoles || [];
+  const box = $("discoverResults");
+  box.replaceChildren();
   if (!consoles.length) {
-    $("discoverResults").innerHTML = '<span class="muted">No PS5 consoles responded to DDP SRCH.</span>';
+    box.innerHTML = '<span class="muted">No PS5 consoles responded to DDP SRCH.</span>';
     return;
   }
-  $("discoverResults").innerHTML = consoles
-    .map(
-      (c) => `
-      <div class="chip">
-        <strong>${c.name}</strong> (${c.host}, FW ${c.firmware})
-        <button class="btn small secondary" data-use-stock="${c.host}" type="button">Use as Stock</button>
-        <button class="btn small secondary" data-use-modded="${c.host}" type="button">Use as Modded</button>
-      </div>`
-    )
-    .join("");
-  $("discoverResults").querySelectorAll("[data-use-stock]").forEach((b) => {
-    b.onclick = () => ($("cfgStockIp").value = b.dataset.useStock);
-  });
-  $("discoverResults").querySelectorAll("[data-use-modded]").forEach((b) => {
-    b.onclick = () => {
-      $("cfgModdedIp").value = b.dataset.useModded;
+  for (const c of consoles) {
+    const chip = document.createElement("div");
+    chip.className = "chip";
+    chip.textContent = `${c.name} (${c.host}, FW ${c.firmware}) `;
+    const b1 = document.createElement("button");
+    b1.className = "btn small secondary";
+    b1.type = "button";
+    b1.textContent = "Use as Stock";
+    b1.onclick = () => {
+      $("cfgStockIp").value = c.host;
+      state.config.stock.host_id = c.host_id || "";
+      state.config.stock.firmware = c.firmware || "";
+      $("stockMetaInfo").textContent = `Host ID: ${c.host_id || "—"} · FW: ${c.firmware || "—"}`;
+    };
+    const b2 = document.createElement("button");
+    b2.className = "btn small secondary";
+    b2.type = "button";
+    b2.textContent = "Use as Modded";
+    b2.onclick = () => {
+      $("cfgModdedIp").value = c.host;
       loadModdedUsers();
     };
-  });
+    chip.append(b1, b2);
+    box.appendChild(chip);
+  }
 };
 
 async function loadModdedUsers() {
@@ -549,7 +983,7 @@ async function loadModdedUsers() {
   const ip = $("cfgModdedIp").value.trim();
   const port = Number($("cfgSavemgrPort").value || 8082);
   if (!ip) {
-    box.innerHTML = "";
+    box.replaceChildren();
     return;
   }
   box.innerHTML = '<span class="muted">Loading modded PS5 users...</span>';
@@ -557,8 +991,12 @@ async function loadModdedUsers() {
     const data = await api(
       `/api/modded/users?ip=${encodeURIComponent(ip)}&port=${encodeURIComponent(port)}`
     );
+    box.replaceChildren();
     if (!data.reachable) {
-      box.innerHTML = `<span class="muted">${data.error || "SaveMgr unreachable"}</span>`;
+      const span = document.createElement("span");
+      span.className = "muted";
+      span.textContent = data.error || "SaveMgr unreachable";
+      box.appendChild(span);
       return;
     }
     const users = data.users || [];
@@ -567,32 +1005,33 @@ async function loadModdedUsers() {
       return;
     }
     const currentUid = $("cfgModdedUid").value.trim().toLowerCase();
-    box.innerHTML = users
-      .map((u) => {
-        const sample = u.title_ids.length ? ` (${u.title_ids.slice(0, 4).join(", ")}${u.title_ids.length > 4 ? "…" : ""})` : "";
-        const selected = currentUid === u.id.toLowerCase();
-        return `<button class="chip" type="button" data-pick-uid="${u.id}" style="${selected ? "border-color:var(--accent);" : ""}">
-          <strong>${u.name}</strong> · <span class="mono">${u.id}</span> · ${u.ps5_save_count} PS5 save(s)${sample}
-        </button>`;
-      })
-      .join("");
-    box.querySelectorAll("[data-pick-uid]").forEach((btn) => {
+    for (const u of users) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `chip ${currentUid === u.id ? "selected" : ""}`;
+      btn.textContent = `${u.name} (${u.id}) · ${u.ps5_save_count} saves${
+        u.account_id ? ` · ${u.account_id}` : ""
+      }`;
       btn.onclick = () => {
-        $("cfgModdedUid").value = btn.dataset.pickUid;
+        $("cfgModdedUid").value = u.id;
+        if (u.account_id) $("cfgModdedAid").value = u.account_id;
         loadModdedUsers();
       };
-    });
+      box.appendChild(btn);
+    }
   } catch (err) {
-    box.innerHTML = `<span class="muted">${err.message}</span>`;
+    box.replaceChildren();
+    const span = document.createElement("span");
+    span.className = "muted";
+    span.textContent = err.message;
+    box.appendChild(span);
   }
 }
 
 $("btnLoadModdedUsers").onclick = loadModdedUsers;
 
-(async () => {
+(async function init() {
   await loadConfig();
   await loadHealth();
-  await loadModdedUsers();
-  await loadBackups();
-  setInterval(loadHealth, 10000);
+  setDirection("stock_to_modded");
 })();

@@ -61,3 +61,17 @@ def test_backup_lifecycle_confirmation_and_pruning(tmp_path: Path) -> None:
     listing = mgr.list_bundles()
     assert len(listing["bundles"]) == 2
     assert listing["total_size_bytes"] >= 0
+
+
+def test_cleanup_interrupted_bundles(tmp_path: Path) -> None:
+    mgr = BackupManager(tmp_path / "backups")
+    b_stale = mgr.create_bundle("modded_to_stock", "PPSA38500", "PPSA01547", "2ce94b4d2e264c29", "3211cfffc7e69851", "stock")
+    (mgr.bundle_dir(b_stale.id) / "converted" / "sdimg_X").write_bytes(b"TMP")
+    b_ok = mgr.create_bundle("stock_to_modded", "PPSA01547", "PPSA38500", "3211cfffc7e69851", "2ce94b4d2e264c29", "modded")
+    mgr.mark_pending_confirmation(b_ok.id)
+
+    recovered = mgr.cleanup_interrupted_bundles()
+    assert recovered == [b_stale.id]
+    assert mgr.load_manifest(b_stale.id).status == "failed"
+    assert not (mgr.bundle_dir(b_stale.id) / "converted").exists()
+    assert mgr.load_manifest(b_ok.id).status == "pending_confirmation"
