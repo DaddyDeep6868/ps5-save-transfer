@@ -4,3 +4,5 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .DS_Store
+ps5_payload/build/
+ps5_payload/savemgr/src/ui.h

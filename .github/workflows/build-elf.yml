@@ -1,0 +1,44 @@
+name: Build Unified PS5 Payload
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ps5_payload/**'
+      - '.github/workflows/build-elf.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'ps5_payload/**'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            make xxd unzip ca-certificates curl \
+            clang-18 llvm-18 lld-18
+          sudo ln -sf /usr/bin/llvm-objcopy-18 /usr/bin/llvm-objcopy
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/bin/ld.lld
+
+      - name: Download PS5 Payload SDK
+        run: |
+          curl -fLsS -o /tmp/ps5-payload-sdk.zip \
+            https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
+          unzip -q /tmp/ps5-payload-sdk.zip -d /tmp
+
+      - name: Build ps5-save-transfer.elf
+        working-directory: ps5_payload
+        run: make PS5_PAYLOAD_SDK=/tmp/ps5-payload-sdk
+
+      - name: Upload ELF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps5-save-transfer.elf
+          path: ps5_payload/dist/ps5-save-transfer.elf
