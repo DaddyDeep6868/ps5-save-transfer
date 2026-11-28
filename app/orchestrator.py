@@ -492,7 +492,8 @@ class TransferOrchestrator:
             step1,
             (
                 "Open Data Transfer: Settings → System → System Software → Data Transfer → "
-                f"Continue → select '{display_name}' → check Saved Data → Next → Start Transfer."
+                f"Continue → select '{display_name}'. On the Select Data screen, check ONLY "
+                "User Data (your saved data), UNCHECK Console Settings, then select Next → Start Transfer."
             ),
             (
                 "Do NOT press the Stock PS5 power button if asked to press the source console's "
