@@ -162,11 +162,12 @@ def test_decrypt_encrypt_resign_framing_and_byte_reversal(tmp_path: Path) -> Non
         assert srv.jobs[0]["params"] == {"include_sce_sys": True}
         assert logs == ["working"]
 
-        # encrypt -> verify byte-reversed account_id for 5198e6c7ffcf1132
+        # encrypt -> verify byte-reversed account_id for 5198e6c7ffcf1132 and explicit savename
         enc_out = tmp_path / "enc_out"
         client.encrypt_zip(dec_out, enc_out, "5198e6c7ffcf1132")
         assert srv.jobs[1]["operation"] == "encrypt"
         assert srv.jobs[1]["params"]["account_id"] == "3211cfffc7e69851"
+        assert srv.jobs[1]["params"]["savename"] == "enc_out"
         assert enc_out.read_bytes() == b"\x00" * 0x1200
 
         # resign -> verify byte-reversed account_id for 2ce94b4d2e264c29

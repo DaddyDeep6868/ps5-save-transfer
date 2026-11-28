@@ -92,3 +92,48 @@ def test_reregion_rejects_bad_inputs(tmp_path: Path) -> None:
         zf.writestr("../evil.txt", b"x")
     with pytest.raises(ValueError, match="Unsafe archive path"):
         reregion_decrypted_zip(bad_path_zip, tmp_path / "out2.zip", "PPSA01547", "PPSA38500")
+
+
+def test_reregion_zip_flattens_single_save_wrapper_including_sce_sys_only(tmp_path: Path) -> None:
+    sfo = build_synthetic_sfo("PPSA38500", "2ce94b4d2e264c29")
+    chives = b'{"pfs":{"fs_ext":12},"encrypted_name":"sdimg_SAVEDATA00"}'
+
+    # Case A: sce_sys-only save wrapped in <savename>/ (exact sdimg_SAVEDATA00 failure layout)
+    case_a_in = tmp_path / "case_a_in.zip"
+    case_a_out = tmp_path / "case_a_out.zip"
+    with ZipFile(case_a_in, "w", compression=ZIP_STORED) as zf:
+        zf.writestr("sdimg_SAVEDATA00/chives.json", chives)
+        zf.writestr("sdimg_SAVEDATA00/sce_sys/param.sfo", sfo)
+    reregion_decrypted_zip(case_a_in, case_a_out, "PPSA38500", "PPSA01547")
+    with ZipFile(case_a_out, "r") as zf:
+        assert {i.filename for i in zf.infolist()} == {"chives.json", "sce_sys/param.sfo"}
+        assert all(i.compress_type == ZIP_STORED for i in zf.infolist())
+        assert zf.read("chives.json") == chives
+        assert parse_sfo(zf.read("sce_sys/param.sfo")).title_id == "PPSA01547"
+
+    # Case B: wrapped save with explicit dir entries + payload file
+    case_b_in = tmp_path / "case_b_in.zip"
+    case_b_out = tmp_path / "case_b_out.zip"
+    with ZipFile(case_b_in, "w", compression=ZIP_STORED) as zf:
+        zf.writestr("sdimg_SAVEDATAPlayer/", b"")
+        zf.writestr("sdimg_SAVEDATAPlayer/chives.json", chives)
+        zf.writestr("sdimg_SAVEDATAPlayer/sce_sys/", b"")
+        zf.writestr("sdimg_SAVEDATAPlayer/sce_sys/param.sfo", sfo)
+        zf.writestr("sdimg_SAVEDATAPlayer/SAVEDATAPlayer", b"PLAYER_BLOB")
+    reregion_decrypted_zip(case_b_in, case_b_out, "PPSA38500", "PPSA01547")
+    with ZipFile(case_b_out, "r") as zf:
+        file_names = {i.filename for i in zf.infolist() if not i.is_dir()}
+        assert file_names == {"chives.json", "sce_sys/param.sfo", "SAVEDATAPlayer"}
+        assert zf.read("SAVEDATAPlayer") == b"PLAYER_BLOB"
+        assert parse_sfo(zf.read("sce_sys/param.sfo")).title_id == "PPSA01547"
+
+    # Case C: already flat sce_sys-only save must NOT strip sce_sys/
+    case_c_in = tmp_path / "case_c_in.zip"
+    case_c_out = tmp_path / "case_c_out.zip"
+    with ZipFile(case_c_in, "w", compression=ZIP_STORED) as zf:
+        zf.writestr("chives.json", chives)
+        zf.writestr("sce_sys/param.sfo", sfo)
+    reregion_decrypted_zip(case_c_in, case_c_out, "PPSA38500", "PPSA01547")
+    with ZipFile(case_c_out, "r") as zf:
+        assert {i.filename for i in zf.infolist()} == {"chives.json", "sce_sys/param.sfo"}
+        assert parse_sfo(zf.read("sce_sys/param.sfo")).title_id == "PPSA01547"

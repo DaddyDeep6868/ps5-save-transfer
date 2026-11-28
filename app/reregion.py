@@ -216,6 +216,46 @@ def _validate_archive_name(name: str, is_dir: bool = False) -> str:
     return out
 
 
+def _strip_enclosing_save_dirs(
+    entries: list[tuple[ZipInfo, str, bool, int]],
+) -> list[tuple[ZipInfo, str, bool, int]]:
+    """Unwrap enclosing <savename>/ wrapper dirs so sce_sys/param.sfo sits at ZIP root.
+
+    worker.c's flatten_single_save_directory() checks files/sce_sys/param.sfo only before
+    its loop; when a decrypted container holds only sce_sys/ + chives.json sidecar under
+    <savename>/, a second loop iteration flattens sce_sys/ into files/ and breaks encrypt.
+    """
+    current = list(entries)
+    while current:
+        if any(not is_dir and name.lower() == "sce_sys/param.sfo" for _, name, is_dir, _ in current):
+            break
+        top_levels = {name.rstrip("/").split("/", 1)[0] for _, name, _, _ in current if name.rstrip("/")}
+        if len(top_levels) != 1:
+            break
+        top = next(iter(top_levels))
+        if top.lower() == "sce_sys":
+            break
+        prefix = f"{top}/"
+        if not any(
+            not is_dir
+            and name.startswith(prefix)
+            and (
+                name[len(prefix) :].lower() == "sce_sys/param.sfo"
+                or name[len(prefix) :].lower().endswith("/sce_sys/param.sfo")
+            )
+            for _, name, is_dir, _ in current
+        ):
+            break
+        stripped: list[tuple[ZipInfo, str, bool, int]] = []
+        for item, name, is_dir, mode in current:
+            new_name = name[len(prefix) :] if name.startswith(prefix) else name
+            if is_dir and not new_name:
+                continue
+            stripped.append((item, new_name, is_dir, mode))
+        current = stripped
+    return current
+
+
 def reregion_decrypted_zip(
     input_zip: Path,
     output_zip: Path,
@@ -237,13 +277,16 @@ def reregion_decrypted_zip(
 
     try:
         with ZipFile(input_zip, "r") as src, ZipFile(tmp_path, "w", compression=ZIP_STORED, allowZip64=False) as dst:
+            validated: list[tuple[ZipInfo, str, bool, int]] = []
             for item in src.infolist():
                 mode = item.external_attr >> 16
                 if stat.S_ISLNK(mode):
                     raise ValueError(f"Symlink entries are not supported: {item.filename}")
                 is_dir = item.is_dir() or stat.S_IFMT(mode) == stat.S_IFDIR
                 clean_name = _validate_archive_name(item.filename, is_dir=is_dir)
+                validated.append((item, clean_name, is_dir, mode))
 
+            for item, clean_name, is_dir, mode in _strip_enclosing_save_dirs(validated):
                 if is_dir:
                     zi = ZipInfo(clean_name)
                     zi.compress_type = ZIP_STORED

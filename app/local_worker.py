@@ -306,7 +306,7 @@ class LocalWorkerClient:
                 "encrypt",
                 Path(decrypted_zip),
                 result_zip,
-                {"account_id": sfo_aid},
+                {"account_id": sfo_aid, "savename": Path(out_container).name},
                 on_log=on_log,
                 cancel_event=cancel_event,
             )
