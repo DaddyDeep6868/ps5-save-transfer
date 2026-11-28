@@ -177,6 +177,7 @@ assert os.environ["DT_AUTO_POWER"] == "1"
 assert os.environ["DT_UPLOAD_KIND"] == "save"
 assert os.environ["DT_SYSTEM_VERSION"] == "14230000"
 print("[tcp] source listening on 1004; select PS5SaveTransfer on the PS5", flush=True)
+print("[data] GFP5 file complete id=65536 bytes=6291456", flush=True)
 print("[cmd] response complete cmd=0xb3", flush=True)
 print("[cmd] response complete cmd=0x94", flush=True)
 """,
@@ -219,6 +220,55 @@ print("[cmd] response complete cmd=0x94", flush=True)
     )
     assert ok is True
     assert any("cmd=0x94" in e["message"] for e in events)
+
+
+def test_run_stock_upload_server_fails_on_0x94_without_save_transfer(tmp_path: Path, monkeypatch) -> None:
+    fake_source = tmp_path / "fake_source_premature.py"
+    fake_source.write_text(
+        """
+print("[tcp] source listening on 1004; select PS5SaveTransfer on the PS5", flush=True)
+print("[data] cmd=0xa0 sub=1 version=0x140 body=8", flush=True)
+print("[data] cmd=0xb2 sub=2 version=0x140 body=96", flush=True)
+print("[data] cmd=0x92 sub=3 version=0x140 body=4000000", flush=True)
+print("[cmd] response complete cmd=0x94", flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    import subprocess as stdlib_subprocess
+    real_popen = stdlib_subprocess.Popen
+
+    class _FakePopen:
+        def __init__(self, cmd, **kwargs):
+            self.real = real_popen([sys.executable, str(fake_source)], **kwargs)
+            self.stdin = self.real.stdin
+            self.stdout = self.real.stdout
+
+        def poll(self):
+            return self.real.poll()
+
+        def wait(self, timeout=None):
+            return self.real.wait(timeout=timeout)
+
+        def terminate(self):
+            return self.real.terminate()
+
+        def kill(self):
+            return self.real.kill()
+
+    monkeypatch.setattr("app.stock_client.subprocess.Popen", _FakePopen)
+    client = StockClient(python_bin=sys.executable)
+    import pytest
+    with pytest.raises(Exception, match="without downloading any save files"):
+        client.run_stock_upload_server(
+            tmp_path,
+            tmp_path / "meta.db",
+            tmp_path / "manifest.json",
+            "192.168.1.60",
+            9022,
+            system_version="0x14230000",
+            cancel_event=threading.Event(),
+        )
 
 
 def test_probe_stock_console_awake_standby_and_offline() -> None:

@@ -513,13 +513,15 @@ class StockClient:
         assert proc.stdout is not None
 
         completed = False
+        gfp5_files_sent = 0
         saw_b3 = False
-        saw_94 = False
+        reboot_requested = False
+        reboot_authenticated = False
         error_msg: str | None = None
         deadline = time.monotonic() + timeout
 
         def _reader() -> None:
-            nonlocal completed, saw_b3, saw_94, error_msg
+            nonlocal completed, gfp5_files_sent, saw_b3, reboot_requested, reboot_authenticated, error_msg
             assert proc.stdout is not None
             for raw_line in proc.stdout:
                 line = raw_line.strip()
@@ -528,15 +530,41 @@ class StockClient:
                 if on_event:
                     on_event({"type": "log", "message": line})
                 lower = line.lower()
-                if "response complete cmd=0xb3" in lower or "[data] cmd=0xb3" in lower:
+                if "[data] gfp5 file complete" in lower:
+                    gfp5_files_sent += 1
+                if "cmd=0xb3" in lower:
                     saw_b3 = True
+                if "response complete cmd=0xb0" in lower:
+                    reboot_requested = True
+                if reboot_requested and "response complete cmd=0x93" in lower:
+                    reboot_authenticated = True
                 if "response complete cmd=0x94" in lower:
-                    saw_94 = True
-                if saw_94 or (saw_b3 and "session ended" in lower):
+                    if saw_b3 and gfp5_files_sent > 0 and not reboot_requested:
+                        completed = True
+                        return
+                    if not reboot_requested:
+                        error_msg = (
+                            f"Stock PS5 disconnected (0x94) without downloading any save files "
+                            f"(files_sent={gfp5_files_sent}, cmd_0xb3={saw_b3}). Make sure the existing save "
+                            "is deleted on Stock PS5 first and Saved Data is selected on the Data Transfer "
+                            "screen before starting transfer."
+                        )
+                        return
+                if reboot_authenticated and "[cmd] session ended:" in lower:
+                    if gfp5_files_sent > 0:
+                        completed = True
+                    else:
+                        error_msg = "Stock PS5 ended reboot session without downloading any save files."
+                    return
+                if saw_b3 and gfp5_files_sent > 0 and not reboot_requested and "session ended:" in lower:
                     completed = True
                     return
-                if "session ended:" in lower and not saw_b3:
-                    error_msg = line
+                if "[cmd] session ended:" in lower and not saw_b3 and not reboot_requested:
+                    error_msg = (
+                        "Stock PS5 closed the connection before any save data was sent. Make sure the "
+                        "existing save is deleted on Stock PS5 first and retry Data Transfer."
+                    )
+                    return
 
         t = threading.Thread(target=_reader, daemon=True)
         t.start()
