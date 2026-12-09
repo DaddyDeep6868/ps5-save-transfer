@@ -130,7 +130,15 @@ static void worker_self_update(worker_config_t *cfg) {
 static int account_id_to_sfo_bytes(const char *hex, uint8_t out[8]) {
     if (hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) hex += 2;
     if (strlen(hex) != 16) return -1;
-    return hex_to_bytes(hex, out, 8) == 8 ? 0 : -1;
+
+    uint8_t canonical[8];
+    if (hex_to_bytes(hex, canonical, 8) != 8) return -1;
+
+    for (int i = 0; i < 8; i++) {
+        out[i] = canonical[7 - i];
+    }
+
+    return 0;
 }
 
 static int patch_sfo_account_bytes(uint8_t *sfo, size_t size, const uint8_t account[8]) {
